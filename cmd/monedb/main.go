@@ -30,6 +30,7 @@ func main() {
 	srv := server.New(server.Config{Addr: *addr, DataDir: *dataDir}, logger)
 	if err := srv.ListenAndServe(ctx); err != nil {
 		logger.Error("server stopped with error", "err", err)
-		os.Exit(1)
+		stop()
+		os.Exit(1) //nolint:gocritic // stop() is called explicitly above
 	}
 }
