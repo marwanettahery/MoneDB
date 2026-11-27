@@ -1,70 +1,229 @@
-// Package page defines the fixed-size on-disk page, the unit of I/O.
+// Package page implements slotted pages: fixed-size blocks of bytes that are
+// the unit of I/O between memory and disk.
 //
-// Layout (slotted page, like PostgreSQL's heap pages):
-//
-//	+--------+-----------------+--------------------->      <------------------+
-//	| header | slot array -->  |     free space      |   <-- tuple data          |
-//	+--------+-----------------+--------------------->      <------------------+
+// A page is laid out as [header | slot array -> ... free space ... <- tuples]:
+// the slot array grows forward from the header and tuple data grows backward
+// from the end of the page. A slot stores the offset and length of one tuple,
+// so a tuple is addressed by its slot number.
 package page
 
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
+
+	"github.com/marwanettahery/MoneDB/internal/types"
 )
 
-// Size is the size of a page in bytes (same default as PostgreSQL).
-const Size = 8192
+// Size is the size of a page in bytes.
+const Size = 8 * 1024
 
-// HeaderSize is the number of bytes reserved for the page header.
-const HeaderSize = 16
+// slotSize is the size in bytes of one slot: offset (2) + length (2).
+const slotSize = 4
+
+// HeaderSize is the number of bytes used by the header at the start of a page.
+const HeaderSize = 24
+
+// Errors returned by Page methods.
+var (
+	// ErrCorrupt is returned when the page header or a slot is inconsistent.
+	ErrCorrupt = errors.New("page: corrupt header")
+	// ErrInvalidSlot is returned when a slot does not exist or was deleted.
+	ErrInvalidSlot = errors.New("page: invalid slot")
+	// ErrPageFull is returned when a tuple does not fit in the free space.
+	ErrPageFull = errors.New("page: not enough free space")
+	// ErrEmptyTuple is returned when trying to insert a tuple with no bytes.
+	ErrEmptyTuple = errors.New("page: empty tuple")
+)
 
 // ID identifies a page inside a file.
 type ID uint32
 
-// InvalidID marks the absence of a page.
-const InvalidID ID = 0xFFFFFFFF
-
-// Header is the page header.
-type Header struct {
-	ID        ID     // page number
-	LSN       uint64 // log sequence number of the last WAL record that modified the page
-	NumSlots  uint16 // number of entries in the slot array
-	FreeUpper uint16 // offset where tuple data begins (grows downward)
+// tupleHeader holds per-row metadata.
+//
+//nolint:unused // used by the upcoming tuple Encode/Decode.
+type tupleHeader struct {
+	isNull bool
 }
 
-// Page is a raw page buffer.
+// Slot locates one tuple inside a page.
+type Slot struct {
+	Offset uint16 // start of the tuple, from the beginning of the page
+	Length uint16 // size of the tuple in bytes (0 = deleted)
+}
+
+// Field is one column value of a row, in memory.
+//
+//nolint:unused // used by the upcoming tuple Encode/Decode.
+type Field struct {
+	fieldType types.Type
+	value     any
+	isNull    bool
+}
+
+// Tuple is a row in memory; it is serialized to bytes before Insert.
+//
+//nolint:unused // used by the upcoming tuple Encode/Decode.
+type Tuple struct {
+	header tupleHeader
+	fields []Field
+}
+
+// Header is the decoded view of the first HeaderSize bytes of a page.
+type Header struct {
+	ID        ID     // octets [0:4)
+	LSN       uint64 // [4:12)
+	Checksum  uint32 // [12:16)
+	NumSlots  uint16 // [16:18)
+	FreeLower uint16 // [18:20)  fin du slot array
+	FreeUpper uint16 // [20:22)  début des tuples
+	Flags     uint16 // [22:24)
+}
+
+// Page is a raw page; Data is written to and read from disk as-is.
 type Page struct {
 	Data [Size]byte
 }
 
-// ErrCorrupt is returned when a page header is inconsistent.
-var ErrCorrupt = errors.New("page: corrupt header")
-
-// New returns an empty, initialized page with the given ID.
+// New returns an empty page whose whole body is free space.
 func New(id ID) *Page {
-	p := &Page{}
-	p.SetHeader(Header{ID: id, FreeUpper: Size})
-	return p
+	page := &Page{}
+	page.SetHeader(Header{ID: id, FreeLower: HeaderSize, FreeUpper: Size})
+	return page
 }
 
-// Header decodes the page header.
-func (p *Page) Header() (Header, error) {
-	h := Header{
-		ID:        ID(binary.LittleEndian.Uint32(p.Data[0:4])),
-		LSN:       binary.LittleEndian.Uint64(p.Data[4:12]),
-		NumSlots:  binary.LittleEndian.Uint16(p.Data[12:14]),
-		FreeUpper: binary.LittleEndian.Uint16(p.Data[14:16]),
-	}
-	if int(h.FreeUpper) < HeaderSize || int(h.FreeUpper) > Size {
-		return h, ErrCorrupt
-	}
-	return h, nil
+// SetHeader encodes header into the first HeaderSize bytes of the page.
+func (page *Page) SetHeader(header Header) {
+	d := page.Data[:]
+	binary.LittleEndian.PutUint32(d[0:4], uint32(header.ID))
+	binary.LittleEndian.PutUint64(d[4:12], header.LSN)
+	binary.LittleEndian.PutUint32(d[12:16], header.Checksum)
+	binary.LittleEndian.PutUint16(d[16:18], header.NumSlots)
+	binary.LittleEndian.PutUint16(d[18:20], header.FreeLower)
+	binary.LittleEndian.PutUint16(d[20:22], header.FreeUpper)
+	binary.LittleEndian.PutUint16(d[22:24], header.Flags)
 }
 
-// SetHeader encodes h into the page.
-func (p *Page) SetHeader(h Header) {
-	binary.LittleEndian.PutUint32(p.Data[0:4], uint32(h.ID))
-	binary.LittleEndian.PutUint64(p.Data[4:12], h.LSN)
-	binary.LittleEndian.PutUint16(p.Data[12:14], h.NumSlots)
-	binary.LittleEndian.PutUint16(p.Data[14:16], h.FreeUpper)
+// Header decodes the page header and checks that it is consistent.
+func (page *Page) Header() (Header, error) {
+	header := Header{}
+	d := page.Data[:]
+	header.ID = ID(binary.LittleEndian.Uint32(d[0:4]))
+	header.LSN = binary.LittleEndian.Uint64(d[4:12])
+	header.Checksum = binary.LittleEndian.Uint32(d[12:16])
+	header.NumSlots = binary.LittleEndian.Uint16(d[16:18])
+	header.FreeLower = binary.LittleEndian.Uint16(d[18:20])
+	header.FreeUpper = binary.LittleEndian.Uint16(d[20:22])
+	header.Flags = binary.LittleEndian.Uint16(d[22:24])
+	if header.FreeLower < HeaderSize || header.FreeLower > header.FreeUpper || header.FreeUpper > Size {
+		return header, ErrCorrupt
+	}
+	return header, nil
+}
+
+// FromBytes builds a page from exactly Size bytes (e.g. read from disk).
+func FromBytes(data []byte) (*Page, error) {
+	if len(data) != Size {
+		return nil, fmt.Errorf("data can't fit in one page")
+	}
+	page := &Page{}
+	copy(page.Data[:], data)
+	return page, nil
+}
+
+// FreeSpace returns the largest tuple (in bytes) that Insert can still store,
+// i.e. the free space minus the slot the tuple will need.
+func (page *Page) FreeSpace() int {
+	header, err := page.Header()
+	if err != nil {
+		return 0
+	}
+	free := int(header.FreeUpper) - int(header.FreeLower) - slotSize
+	if free < 0 {
+		return 0
+	}
+	return free
+}
+func (page *Page) slot(i uint16) (Slot, error) {
+	header, err := page.Header()
+	if err != nil {
+		return Slot{}, ErrCorrupt
+	}
+	NumberOffSlots := header.NumSlots
+	if i >= NumberOffSlots {
+		return Slot{}, ErrInvalidSlot
+	}
+	slotsArray := page.Data[HeaderSize:] // We dont' care about the rest
+	desiredSlot := slotsArray[slotSize*i : slotSize*(i+1)]
+	offset := binary.LittleEndian.Uint16(desiredSlot[0:2]) // Noob maths but it works
+	length := binary.LittleEndian.Uint16(desiredSlot[2:4])
+	return Slot{Offset: offset, Length: length}, nil
+}
+func (page *Page) setSlot(i uint16, slot Slot) error {
+	header, err := page.Header()
+	if err != nil {
+		return ErrCorrupt
+	}
+	NumberOffSlots := header.NumSlots
+	if i >= NumberOffSlots {
+		return ErrInvalidSlot
+	}
+	slotsArray := page.Data[HeaderSize:]
+	desiredSlot := slotsArray[slotSize*i : slotSize*(i+1)]
+	binary.LittleEndian.PutUint16(desiredSlot[:2], slot.Offset)
+	binary.LittleEndian.PutUint16(desiredSlot[2:4], slot.Length)
+	return nil
+}
+
+// Insert copies tuple into the page and returns its slot number.
+func (page *Page) Insert(tuple []byte) (uint16, error) {
+	if len(tuple) == 0 {
+		return 0, ErrEmptyTuple
+	}
+	if len(tuple) > page.FreeSpace() {
+		return 0, ErrPageFull
+	}
+	header, err := page.Header()
+	if err != nil {
+		return 0, ErrCorrupt
+	}
+	slotID := header.NumSlots
+	header.NumSlots++
+	copy(page.Data[int(header.FreeUpper)-len(tuple):header.FreeUpper], tuple)
+	header.FreeUpper -= uint16(len(tuple))
+	header.FreeLower += slotSize
+	page.SetHeader(header)
+
+	if err := page.setSlot(slotID, Slot{Offset: header.FreeUpper, Length: uint16(len(tuple))}); err != nil {
+		return 0, err
+	}
+	return slotID, nil
+}
+
+// Get returns the bytes of the tuple stored in slotID. The returned slice
+// aliases the page: copy it to keep it after the page changes.
+func (page *Page) Get(slotID uint16) ([]byte, error) {
+	s, err := page.slot(slotID)
+	if err != nil {
+		return nil, err
+	}
+	start, end := int(s.Offset), int(s.Offset)+int(s.Length)
+	if s.Length == 0 {
+		return nil, ErrInvalidSlot
+	}
+	if start < HeaderSize || end > Size {
+		return nil, ErrCorrupt
+	}
+	return page.Data[start:end], nil
+}
+
+// Delete marks the tuple in slotID as deleted by setting its length to 0.
+// The space is not reclaimed.
+func (page *Page) Delete(slotID uint16) error {
+	s, err := page.slot(slotID)
+	if err != nil {
+		return err
+	}
+	s.Length = 0
+	return page.setSlot(slotID, s)
 }
