@@ -5,6 +5,17 @@ import (
 	"testing"
 )
 
+// TestAllocateWriteRead : scénario complet, de bout en bout.
+//
+//	Ouvrir un fichier -> Allocate une page -> y écrire "hello monedb" -> Write -> Close
+//	puis rouvrir le même fichier et vérifier que :
+//	  - NumPages() == 1 (le nombre de pages se déduit de la taille du fichier)
+//	  - Read(0) rend la page avec "hello monedb" aux mêmes octets
+//	  - Read(5) (page inexistante) renvoie une erreur
+//
+// Ce qu'il faut pour le faire passer : Open crée le fichier avec des droits lisibles
+// (0o644, sinon la réouverture échoue), Write/Read utilisent l'offset id * page.Size,
+// et la première page allouée a l'ID 0.
 func TestAllocateWriteRead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	m, err := Open(path)

@@ -12,3 +12,4 @@ data/
 *.db
 coverage.out
 coverage.html
+.vscode/

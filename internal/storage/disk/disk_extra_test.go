@@ -9,6 +9,9 @@ import (
 	"github.com/marwanettahery/MoneDB/internal/storage/page"
 )
 
+// openTemp ouvre un Manager sur un fichier "test.db" neuf dans un dossier temporaire
+// (supprimé à la fin du test) et le ferme automatiquement via t.Cleanup.
+// Renvoie aussi le chemin, pour pouvoir inspecter ou rouvrir le fichier.
 func openTemp(t *testing.T) (*Manager, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "test.db")
@@ -20,6 +23,11 @@ func openTemp(t *testing.T) (*Manager, string) {
 	return m, path
 }
 
+// TestOpenNewFileIsEmpty : un fichier qui n'existe pas encore est créé vide.
+//
+//	Attendu : Open réussit et NumPages() == 0.
+//
+// Il faut : os.O_CREATE dans Open, et NumPages = taille du fichier / page.Size.
 func TestOpenNewFileIsEmpty(t *testing.T) {
 	m, _ := openTemp(t)
 	if got := m.NumPages(); got != 0 {
@@ -27,6 +35,15 @@ func TestOpenNewFileIsEmpty(t *testing.T) {
 	}
 }
 
+// TestOpenErrors : Open refuse les chemins et fichiers invalides (3 cas).
+//
+//  1. dossier parent absent ("missing/test.db")    -> erreur
+//  2. le chemin est un dossier, pas un fichier          -> erreur
+//  3. fichier déjà présent, de taille page.Size+1 (pas un multiple de la taille de page,
+//     donc fichier corrompu/tronqué)                    -> erreur
+//
+// Il faut : vérifier `taille % page.Size == 0` dans Open (cas 3), sinon NumPages()
+// serait faux.
 func TestOpenErrors(t *testing.T) {
 	dir := t.TempDir()
 
@@ -46,6 +63,14 @@ func TestOpenErrors(t *testing.T) {
 	}
 }
 
+// TestAllocateSequentialIDs : chaque Allocate ajoute une page à la fin du fichier.
+//
+//	3 appels à Allocate -> les pages ont les IDs 0, 1, 2 (dans leur header),
+//	NumPages() == 3 et le fichier fait exactement 3 * page.Size octets.
+//
+// Il faut : le nouvel ID = nombre de pages AVANT l'ajout, le compteur doit être
+// initialisé dans Open, et le fichier est étendu d'une page (Truncate ou écriture).
+// Si tu réserves la page 0 aux métadonnées, adapte ce test (IDs à partir de 1).
 func TestAllocateSequentialIDs(t *testing.T) {
 	m, path := openTemp(t)
 	for want := page.ID(0); want < 3; want++ {
@@ -70,6 +95,15 @@ func TestAllocateSequentialIDs(t *testing.T) {
 	}
 }
 
+// TestWriteOverwritesPage : Write écrit la page à SA place dans le fichier, et Read la relit à
+// l'identique.
+//
+//	Allocate -> Insert "v1" dans la page -> Write -> Read(0)
+//	Attendu : la page relue est identique octet par octet (Data) et Get(0) == "v1".
+//	NumPages() reste 1 : Write ne doit pas ajouter de page.
+//
+// Il faut : offset = id * page.Size dans Write ET dans Read (un offset = id seul
+// écrase le début de la page 0 et donne un header corrompu à la lecture).
 func TestWriteOverwritesPage(t *testing.T) {
 	m, _ := openTemp(t)
 	p, err := m.Allocate()
@@ -98,6 +132,12 @@ func TestWriteOverwritesPage(t *testing.T) {
 	}
 }
 
+// TestWriteCorruptPage : Write refuse une page dont le header est invalide.
+//
+//	Une page toute à zéro (var p page.Page) -> Write renvoie page.ErrCorrupt
+//	(on reconnaît l'erreur avec errors.Is).
+//
+// Il faut : lire p.Header() au début de Write et renvoyer son erreur telle quelle.
 func TestWriteCorruptPage(t *testing.T) {
 	m, _ := openTemp(t)
 	var p page.Page // all zeroes: invalid header
@@ -106,6 +146,15 @@ func TestWriteCorruptPage(t *testing.T) {
 	}
 }
 
+// TestPagesPersistAcrossReopen : les données survivent à Close + Open.
+//
+//	3 pages, chacune avec un tuple 'a', 'b', 'c' -> Write, Sync, Close
+//	puis Open sur le même fichier :
+//	  - NumPages() == 3 (le compteur est recalculé depuis la taille du fichier)
+//	  - chaque page relue contient son tuple ('a' en page 0, 'b' en page 1, ...)
+//
+// Il faut : Open initialise le compteur depuis le fichier, Close/Sync ne perdent rien,
+// et le fichier est créé avec les droits 0o644.
 func TestPagesPersistAcrossReopen(t *testing.T) {
 	m, path := openTemp(t)
 	for i := 0; i < 3; i++ {
@@ -146,6 +195,14 @@ func TestPagesPersistAcrossReopen(t *testing.T) {
 	}
 }
 
+// TestOperationsOnClosedManager : après Close, plus aucune opération ne marche.
+//
+//	Read, Write, Allocate, Sync et un 2e Close renvoient tous une erreur
+//	(ils ne doivent ni paniquer ni réussir).
+//
+// Il faut : propager les erreurs de *os.File ("file already closed") au lieu de les
+// ignorer. Attention : NumPages() ne peut pas renvoyer d'erreur, donc elle ne doit pas
+// être appelée par Read/Write (un panic ferait planter le test).
 func TestOperationsOnClosedManager(t *testing.T) {
 	m, _ := openTemp(t)
 	p, err := m.Allocate()
