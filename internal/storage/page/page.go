@@ -18,11 +18,18 @@ import (
 // Size is the size of a page in bytes.
 const Size = 8 * 1024
 
+// InvalidID marks "no page": for example the NextPage of the last page of a heap file.
+// It cannot be a real page ID, because page 0 is a real page.
+const InvalidID ID = 0xFFFFFFFF
+
 // slotSize is the size in bytes of one slot: offset (2) + length (2).
 const slotSize = 4
 
 // HeaderSize is the number of bytes used by the header at the start of a page.
-const HeaderSize = 24
+const HeaderSize = 28
+
+// MaxTupleSize is the largest tuple a page can hold (page size minus header and one slot).
+const MaxTupleSize = Size - slotSize - HeaderSize
 
 // Errors returned by Page methods.
 var (
@@ -78,6 +85,7 @@ type Header struct {
 	FreeLower uint16 // [18:20)  fin du slot array
 	FreeUpper uint16 // [20:22)  début des tuples
 	Flags     uint16 // [22:24)
+	NextPage  ID     // [24:28) next page of the same table (heap file chain)
 }
 
 // Page is a raw page; Data is written to and read from disk as-is.
@@ -88,7 +96,7 @@ type Page struct {
 // New returns an empty page whose whole body is free space.
 func New(id ID) *Page {
 	page := &Page{}
-	page.SetHeader(Header{ID: id, FreeLower: HeaderSize, FreeUpper: Size})
+	page.SetHeader(Header{ID: id, FreeLower: HeaderSize, FreeUpper: Size, NextPage: InvalidID})
 	return page
 }
 
@@ -102,6 +110,7 @@ func (page *Page) SetHeader(header Header) {
 	binary.LittleEndian.PutUint16(d[18:20], header.FreeLower)
 	binary.LittleEndian.PutUint16(d[20:22], header.FreeUpper)
 	binary.LittleEndian.PutUint16(d[22:24], header.Flags)
+	binary.LittleEndian.PutUint32(d[24:28], uint32(header.NextPage))
 }
 
 // Header decodes the page header and checks that it is consistent.
@@ -115,6 +124,7 @@ func (page *Page) Header() (Header, error) {
 	header.FreeLower = binary.LittleEndian.Uint16(d[18:20])
 	header.FreeUpper = binary.LittleEndian.Uint16(d[20:22])
 	header.Flags = binary.LittleEndian.Uint16(d[22:24])
+	header.NextPage = ID(binary.LittleEndian.Uint32(d[24:28]))
 	if header.FreeLower < HeaderSize || header.FreeLower > header.FreeUpper || header.FreeUpper > Size {
 		return header, ErrCorrupt
 	}

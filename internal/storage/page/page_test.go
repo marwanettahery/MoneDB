@@ -30,7 +30,7 @@ func mustHeader(t *testing.T, p *Page) Header {
 
 func TestNew(t *testing.T) {
 	p := New(7)
-	want := Header{ID: 7, FreeLower: HeaderSize, FreeUpper: Size}
+	want := Header{ID: 7, FreeLower: HeaderSize, FreeUpper: Size, NextPage: InvalidID}
 	if got := mustHeader(t, p); got != want {
 		t.Errorf("header = %+v, want %+v", got, want)
 	}
@@ -46,11 +46,41 @@ func TestHeaderRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected header: %+v", h)
 	}
 
-	h.LSN, h.Checksum, h.Flags = 7, 0xDEADBEEF, 3
+	h.LSN, h.Checksum, h.Flags, h.NextPage = 7, 0xDEADBEEF, 3, 9
 	h.NumSlots, h.FreeLower, h.FreeUpper = 3, HeaderSize+3*slotSize, 4000
 	p.SetHeader(h)
 	if got := mustHeader(t, p); got != h {
 		t.Errorf("got %+v, want %+v", got, h)
+	}
+}
+
+// TestNewPageHasNoNextPage : une page neuve n'a pas de page suivante (InvalidID, et non 0,
+// car la page 0 est une vraie page). C'est ce qui permet à un Scan de savoir où s'arrêter.
+func TestNewPageHasNoNextPage(t *testing.T) {
+	if got := mustHeader(t, New(3)).NextPage; got != InvalidID {
+		t.Errorf("NextPage = %#x, want InvalidID", got)
+	}
+}
+
+// TestHeaderNextPagePersisted : NextPage vit dans les octets de la page (Data), pas seulement
+// dans la struct Header. Une page recopiée octet par octet (comme le fait le disque) garde
+// son NextPage, et les champs voisins ne sont pas écrasés.
+func TestHeaderNextPagePersisted(t *testing.T) {
+	p := New(1)
+	h := mustHeader(t, p)
+	h.NextPage = 0xCAFE
+	p.SetHeader(h)
+
+	copied, err := FromBytes(p.Data[:]) // ce que fait un Write puis un Read
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := mustHeader(t, copied)
+	if got.NextPage != 0xCAFE {
+		t.Errorf("NextPage = %#x after a byte copy, want 0xCAFE", got.NextPage)
+	}
+	if got.ID != 1 || got.FreeLower != HeaderSize || got.FreeUpper != Size {
+		t.Errorf("neighbouring fields were altered: %+v", got)
 	}
 }
 
@@ -222,6 +252,7 @@ func TestInsertUpdatesHeader(t *testing.T) {
 		NumSlots:  2,
 		FreeLower: HeaderSize + 2*slotSize,
 		FreeUpper: Size - 10 - 30,
+		NextPage:  InvalidID, // Insert must not touch the chain field
 	}
 	if got := mustHeader(t, p); got != want {
 		t.Errorf("header = %+v, want %+v", got, want)
