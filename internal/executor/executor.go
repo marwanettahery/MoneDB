@@ -1,0 +1,330 @@
+package executor
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/marwanettahery/MoneDB/internal/catalog"
+	"github.com/marwanettahery/MoneDB/internal/row"
+	"github.com/marwanettahery/MoneDB/internal/sql/ast"
+	"github.com/marwanettahery/MoneDB/internal/types"
+)
+
+// Errors returned by the executor. Errors of the catalog (ErrTableExists,
+// ErrTableNotFound, ErrInvalidSchema...) are returned as they are, so callers
+// can test them with errors.Is(err, catalog.ErrTableNotFound).
+var (
+	// ErrUnsupported is returned for a statement or an expression that this
+	// executor cannot run yet (a nil statement, a WHERE clause, an expression
+	// other than a literal in VALUES, or other than * or a column in a SELECT list).
+	ErrUnsupported = errors.New("executor: unsupported statement or expression")
+	// ErrUnknownType is returned by CREATE TABLE for a column type that does not exist.
+	ErrUnknownType = errors.New("executor: unknown column type")
+	// ErrUnknownColumn is returned when a statement names a column that the table does not have.
+	ErrUnknownColumn = errors.New("executor: unknown column")
+	// ErrDuplicateColumn is returned by INSERT when a column appears twice in the column list.
+	ErrDuplicateColumn = errors.New("executor: column listed twice")
+	// ErrValueCount is returned by INSERT when a row does not have as many values as columns.
+	ErrValueCount = errors.New("executor: wrong number of values")
+	// ErrTypeMismatch is returned by INSERT when a value does not fit the type of its column.
+	ErrTypeMismatch = errors.New("executor: value does not match the column type")
+)
+
+// errTODO is returned by the functions that are not implemented yet.
+
+// Result is what a statement returns.
+type Result struct {
+	// Columns are the names of the returned columns (SELECT only).
+	Columns []string
+	// Rows are the returned rows, in storage order (SELECT only). Each row has
+	// one value per entry of Columns. It is empty, not an error, for an empty table.
+	Rows [][]types.Value
+	// Affected is the number of rows inserted (INSERT only).
+	Affected int
+}
+
+// Executor runs parsed statements against a catalog. It is the first piece
+// that connects the parser, the catalog, the heap files and the row codec.
+type Executor struct {
+	cat *catalog.Catalog
+}
+
+// New returns an Executor that works on cat.
+func New(cat *catalog.Catalog) *Executor {
+	return &Executor{cat: cat}
+}
+
+// Execute runs one statement and returns its result. It dispatches on the
+// statement type to execCreateTable, execInsert and execSelect, and returns
+// ErrUnsupported for a nil statement or any other type.
+func (e *Executor) Execute(stmt ast.Statement) (*Result, error) {
+	switch s := stmt.(type) {
+	case *ast.CreateTableStmt:
+		return e.execCreateTable(s)
+	case *ast.InsertStmt:
+		return e.execInsert(s)
+	case *ast.SelectStmt:
+		return e.execSelect(s)
+	default:
+		return nil, ErrUnsupported
+	}
+}
+
+// execCreateTable runs CREATE TABLE. It converts the column definitions with
+// columnsFromDefs and calls catalog.CreateTable. The result is empty (no
+// columns, no rows, Affected 0). NOT NULL and PRIMARY KEY are ignored for now:
+// the catalog does not store them.
+func (e *Executor) execCreateTable(s *ast.CreateTableStmt) (*Result, error) {
+	cols, err := columnsFromDefs(s.Columns)
+	if err != nil {
+		return nil, err
+	}
+	_, err = e.cat.CreateTable(s.Name, cols)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{}, nil
+}
+
+// execInsert runs INSERT INTO table [(columns)] VALUES (...), (...).
+//
+// It looks the table up (catalog.ErrTableNotFound), builds every row with
+// buildInsertRow, and only then encodes (row.Encode) and inserts them
+// (heap.Insert) one by one. All the rows are therefore validated before the
+// first one is written: a statement that fails because of its third row
+// inserts nothing. Affected is the number of rows inserted.
+func (e *Executor) execInsert(s *ast.InsertStmt) (*Result, error) {
+	table, err := e.cat.GetTable(s.Table)
+	if err != nil {
+		return nil, err
+	}
+	schema := schemaTypes(table)
+
+	// First loop: validate and encode every row. Nothing is written yet, so an
+	// error here leaves the table untouched.
+	encoded := make([][]byte, 0, len(s.Rows))
+	for _, rowExprs := range s.Rows {
+		values, err := buildInsertRow(table, s.Columns, rowExprs)
+		if err != nil {
+			return nil, err
+		}
+		buf, err := row.Encode(schema, values)
+		if err != nil {
+			return nil, err
+		}
+		encoded = append(encoded, buf)
+	}
+
+	// Second loop: write the rows.
+	res := &Result{}
+	for _, buf := range encoded {
+		if _, err := table.Heap().Insert(buf); err != nil {
+			return nil, err
+		}
+		res.Affected++
+	}
+	return res, nil
+}
+
+// execSelect runs SELECT <columns> FROM table. It looks the table up
+// (catalog.ErrTableNotFound), resolves the select list with projection, scans
+// the heap (heap.Scan), decodes each tuple (row.Decode) and keeps the selected
+// columns, in the order of the select list. It must close the iterator and
+// check its error. A WHERE clause returns ErrUnsupported for now.
+func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
+	result := &Result{}
+	result.Rows = make([][]types.Value, 0)
+	table, err := e.cat.GetTable(s.Table)
+	if err != nil {
+		return nil, err
+	}
+	// WHERE is not supported yet: fail now, before reading the table
+	if s.Where != nil {
+		return nil, ErrUnsupported
+	}
+	// resolve the select list before reading: an unknown column fails right away
+	names, indexes, err := projection(table, s.Columns)
+	if err != nil {
+		return nil, err
+	}
+	result.Columns = names
+
+	h := table.Heap()
+	it := h.Scan()
+	defer it.Close()
+	buffer := make([][]types.Value, 0)
+	schema := schemaTypes(table)
+	for it.Next() {
+		_, EncodedTuple := it.Tuple()
+		values, err := row.Decode(schema, EncodedTuple)
+		if err != nil {
+			return nil, err
+		}
+		buffer = append(buffer, values)
+	}
+	if err := it.Err(); err != nil {
+		return nil, err
+	}
+	for j := 0; j < len(buffer); j++ {
+		tempBuff := make([]types.Value, 0, len(indexes))
+		for _, i := range indexes {
+			tempBuff = append(tempBuff, buffer[j][i])
+		}
+		result.Rows = append(result.Rows, tempBuff)
+	}
+	return result, nil
+
+}
+
+// columnsFromDefs converts the columns of a CREATE TABLE into catalog columns.
+// Type names are case-insensitive ("int", "INT", "VarChar" are all fine) and
+// are resolved with types.FromName. An unknown name returns ErrUnknownType.
+func columnsFromDefs(defs []ast.ColumnDef) ([]catalog.Column, error) {
+	buffer := make([]catalog.Column, 0)
+	for _, colDef := range defs {
+		col := catalog.Column{}
+		col.Name = colDef.Name
+		switch strings.ToUpper(colDef.Type) {
+		case "INT", "INTEGER", "BIGINT":
+			col.Type = types.Int
+		case "TEXT", "VARCHAR":
+			col.Type = types.Text
+		case "BOOL", "BOOLEAN":
+			col.Type = types.Bool
+		default:
+			return nil, ErrUnknownType
+		}
+		buffer = append(buffer, col)
+	}
+	return buffer, nil
+
+}
+
+// schemaTypes returns the type of each column of t, in order: the schema that
+// row.Encode and row.Decode expect.
+func schemaTypes(t *catalog.Table) []types.Type {
+
+	typs := make([]types.Type, len(t.Columns))
+	for i, col := range t.Columns {
+		typs[i] = col.Type
+	}
+	return typs
+}
+
+// exprToValue converts an expression of a VALUES list to a value for a column
+// of type t. Only literals are supported (ErrUnsupported otherwise).
+//
+//	nil (NULL)  -> types.Null(), for a column of any type
+//	int64       -> an INT value, for an Int column
+//	string      -> a TEXT value, for a Text column
+//	bool        -> a BOOLEAN value, for a Bool column
+//
+// Any other combination (a string in an INT column, a float64, a Go int...)
+// returns ErrTypeMismatch.
+func exprToValue(e ast.Expr, t types.Type) (types.Value, error) {
+	lit, ok := e.(*ast.Literal)
+	if !ok {
+		return types.Value{}, ErrUnsupported
+	}
+
+	switch v := lit.Value.(type) {
+	case nil:
+		return types.Null(), nil
+	case int64:
+		if t == types.Int {
+			return types.NewInt(v), nil
+		}
+	case string:
+		if t == types.Text {
+			return types.NewText(v), nil
+		}
+	case bool:
+		if t == types.Bool {
+			return types.NewBool(v), nil
+		}
+	}
+	// a literal of an unknown type, or one that does not fit the column
+	return types.Value{}, ErrTypeMismatch
+}
+
+// buildInsertRow builds one row of table from the values of one tuple of an
+// INSERT.
+//
+// Without a column list (columns is empty) the values are in the order of the
+// table, and there must be exactly one per column. With a column list, the
+// i-th value goes to the column named columns[i], and every column that is not
+// listed gets NULL. It returns ErrValueCount when the number of values differs
+// from the number of columns (or of listed columns), ErrUnknownColumn for a
+// name the table does not have, ErrDuplicateColumn for a name listed twice,
+// and the errors of exprToValue.
+func buildInsertRow(table *catalog.Table, columns []string, exprs []ast.Expr) (values []types.Value, err error) {
+	if len(columns) == 0 {
+		if len(exprs) != len(table.Columns) {
+			return nil, ErrValueCount
+		}
+		for i, e := range exprs {
+			v, err := exprToValue(e, table.Columns[i].Type)
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, v)
+		}
+	} else {
+		if len(columns) != len(exprs) {
+			return nil, ErrValueCount
+		}
+		// one slot per column of the table, NULL unless a value is given
+		values = make([]types.Value, len(table.Columns))
+		for i := range values {
+			values[i] = types.Null()
+		}
+		seen := make(map[string]bool)
+		for k, colName := range columns {
+			if seen[colName] {
+				return nil, ErrDuplicateColumn
+			}
+			seen[colName] = true
+			i, ok := table.ColumnIndex(colName)
+			if !ok {
+				return nil, ErrUnknownColumn
+			}
+			v, err := exprToValue(exprs[k], table.Columns[i].Type)
+			if err != nil {
+				return nil, err
+			}
+			values[i] = v // position i of the table, not the next free slot
+		}
+
+	}
+	return values, nil
+}
+
+// projection resolves the select list of a SELECT. It returns the name of each
+// output column and, for each of them, its index in the table.
+//
+// A single * stands for every column of the table, in order. A column
+// reference stands for that column (ErrUnknownColumn if the table has no such
+// column), and the same column may be selected several times. Any other
+// expression returns ErrUnsupported.
+func projection(table *catalog.Table, exprs []ast.Expr) (names []string, indexes []int, err error) {
+	for _, e := range exprs {
+		switch x := e.(type) {
+		case *ast.Star:
+			for i, col := range table.Columns {
+				names = append(names, col.Name)
+				indexes = append(indexes, i)
+			}
+		case *ast.ColumnRef:
+			i, ok := table.ColumnIndex(x.Name)
+			if !ok {
+				return nil, nil, ErrUnknownColumn
+			}
+			names = append(names, x.Name)
+			indexes = append(indexes, i)
+		default:
+			return nil, nil, ErrUnsupported
+		}
+	}
+
+	return names, indexes, nil
+}
