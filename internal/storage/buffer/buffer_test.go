@@ -647,3 +647,35 @@ func TestConcurrentFetchUnpin(t *testing.T) {
 	}
 	p.mu.Unlock()
 }
+
+// --- NumPages ---------------------------------------------------------------
+
+// TestNumPages : NumPages reflète le nombre de pages du fichier : 0 sur un
+// fichier neuf, +1 à chaque NewPage, et le nombre de pages déjà présentes
+// quand le fichier existe.
+func TestNumPages(t *testing.T) {
+	dm, _ := newDisk(t, 0)
+	p := newPool(t, dm, 2)
+	if got := p.NumPages(); got != 0 {
+		t.Fatalf("NumPages() on an empty file = %d; want 0", got)
+	}
+	for i := 1; i <= 3; i++ {
+		pg, err := p.NewPage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := pg.Header()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustUnpin(t, p, h.ID, false)
+		if got := p.NumPages(); got != page.ID(i) {
+			t.Errorf("NumPages() after %d NewPage = %d; want %d", i, got, i)
+		}
+	}
+
+	dm2, _ := newDisk(t, 5)
+	if got := newPool(t, dm2, 2).NumPages(); got != 5 {
+		t.Errorf("NumPages() on a 5-page file = %d; want 5", got)
+	}
+}

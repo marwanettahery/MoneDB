@@ -110,6 +110,14 @@ func (p *Pool) NewPage() (*page.Page, error) {
 	return p.fetchPage(pageHeader.ID)
 }
 
+// NumPages returns the number of pages in the underlying file. A new database
+// file has none.
+func (p *Pool) NumPages() page.ID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.disk.NumPages()
+}
+
 // Unpin releases one pin on page id. dirty reports whether the caller modified the page.
 func (p *Pool) Unpin(id page.ID, dirty bool) error {
 	p.mu.Lock()

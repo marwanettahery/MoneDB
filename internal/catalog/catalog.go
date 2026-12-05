@@ -1,0 +1,287 @@
+package catalog
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"sync"
+
+	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
+	"github.com/marwanettahery/MoneDB/internal/storage/heap"
+	"github.com/marwanettahery/MoneDB/internal/storage/page"
+	"github.com/marwanettahery/MoneDB/internal/types"
+)
+
+// Errors returned by the Catalog.
+var (
+	// ErrTableExists is returned by CreateTable when the name is already used.
+	ErrTableExists = errors.New("catalog: table already exists")
+	// ErrTableNotFound is returned when a table name is unknown.
+	ErrTableNotFound = errors.New("catalog: table not found")
+	// ErrInvalidSchema is returned by CreateTable for an empty table name, no
+	// column, an empty or duplicated column name, or a column of type types.Invalid.
+	ErrInvalidSchema = errors.New("catalog: invalid schema")
+	// ErrCorrupt is returned when the stored metadata cannot be decoded.
+	ErrCorrupt = errors.New("catalog: corrupt metadata")
+)
+
+// SystemPage is the page that holds the first page of the catalog's own heap
+// file. On a brand new database file it is the very first page allocated (ID 0).
+const SystemPage page.ID = 0
+
+// Column describes one column of a table.
+type Column struct {
+	Name string
+	Type types.Type
+}
+
+// Table describes one table: its schema and where its rows are stored.
+type Table struct {
+	// Name is the table name (case-sensitive).
+	Name string
+	// Columns are the table columns, in declaration order.
+	Columns []Column
+	// FirstPage is the first page of the table's heap file.
+	FirstPage page.ID
+
+	heap *heap.File
+}
+
+// Heap returns the heap file that stores the rows of the table.
+func (t *Table) Heap() *heap.File {
+
+	return t.heap
+
+}
+
+// ColumnIndex returns the position of the column called name, and false if the
+// table has no such column.
+func (t *Table) ColumnIndex(name string) (int, bool) {
+	for i, col := range t.Columns {
+		if col.Name == name {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+// Catalog keeps the metadata of every table of the database. It is itself
+// stored in a heap file (the "system table"), so it persists like any other
+// data and is reloaded when the database is reopened.
+type Catalog struct {
+	pool   *buffer.Pool
+	system *heap.File          // le heap système (page 0) qui stocke les descriptions
+	tables map[string]*Table   // nom -> table (schéma + heap)
+	rids   map[string]heap.RID // nom -> RID de son tuple dans le heap système
+	mu     sync.Mutex          // plus tard, quand tu géreras la concurrence
+}
+
+// Open loads the catalog from pool. On an empty database file it creates the
+// system heap file (first page = SystemPage); otherwise it reads every table
+// description stored in it and reopens each table's heap file.
+func Open(pool *buffer.Pool) (*Catalog, error) {
+	c := &Catalog{}
+	c.mu = sync.Mutex{}
+	if pool.NumPages() == 0 { // bd vide
+		h, err := heap.New(pool)
+		if err != nil {
+			return nil, err
+		}
+		if h.FirstPage() != SystemPage {
+			return nil, fmt.Errorf("catalog: system heap starts at page %d, want %d", h.FirstPage(), SystemPage)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.pool = pool
+		c.system = h
+		c.tables = make(map[string]*Table)
+		c.rids = map[string]heap.RID{}
+
+	} else {
+		h, err := heap.Open(pool, SystemPage)
+		if err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.pool = pool
+		c.system = h
+		c.tables = make(map[string]*Table)
+		c.rids = map[string]heap.RID{}
+		it := h.Scan()
+		defer it.Close()
+		for it.Next() {
+			rid, tuple := it.Tuple()
+			table, err := decodeTable(tuple)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := c.tables[table.Name]; exists {
+				return nil, ErrCorrupt
+			}
+			table.heap, err = heap.Open(pool, table.FirstPage)
+			if err != nil {
+				return nil, err
+			}
+			c.tables[table.Name] = table
+			c.rids[table.Name] = rid
+		}
+		if err := it.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+
+}
+
+// CreateTable registers a new table and allocates its heap file. The
+// description is persisted in the system heap. It returns ErrTableExists if
+// the name is taken and ErrInvalidSchema if the schema is not valid.
+func (c *Catalog) CreateTable(name string, columns []Column) (*Table, error) {
+	err := validateSchema(name, columns)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.tables[name]; exists {
+		return nil, ErrTableExists
+	}
+	h, err := heap.New(c.pool)
+	if err != nil {
+		return nil, err
+	}
+	firstPage := h.FirstPage()
+	table := &Table{Name: name, FirstPage: firstPage, heap: h, Columns: slices.Clone(columns)}
+	catalogRID, err := c.system.Insert(encodeTable(table))
+	if err != nil {
+		return nil, err
+	}
+	c.rids[table.Name] = catalogRID
+	c.tables[name] = table
+	return table, nil
+}
+
+// GetTable returns the table called name, or ErrTableNotFound.
+func (c *Catalog) GetTable(name string) (*Table, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	table, ok := c.tables[name]
+	if !ok {
+		return nil, ErrTableNotFound
+	}
+	return table, nil
+}
+
+// DropTable removes the table from the catalog (its description is deleted
+// from the system heap), or returns ErrTableNotFound. The name can then be
+// reused. Freeing the pages of the table's heap is out of scope for now.
+func (c *Catalog) DropTable(name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.tables[name]
+	if !ok {
+		return ErrTableNotFound
+	}
+
+	if err := c.system.Delete(c.rids[name]); err != nil {
+		return err
+	}
+	delete(c.tables, name)
+	delete(c.rids, name)
+	return nil
+}
+
+// ListTables returns every table, sorted by name.
+func (c *Catalog) ListTables() []*Table {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tables := make([]*Table, 0)
+	for _, table := range c.tables {
+		tables = append(tables, table)
+	}
+	sort.Slice(tables, func(i, j int) bool {
+		return tables[i].Name < tables[j].Name
+	})
+	return tables
+}
+
+// encodeTable serializes the description of t (name, columns, first page)
+// into the bytes stored as one tuple of the system heap.
+func encodeTable(t *Table) []byte {
+	b := make([]byte, 0)
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(t.Name)))
+	b = append(b, []byte(t.Name)...)
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(t.Columns)))
+	for _, col := range t.Columns {
+		b = binary.LittleEndian.AppendUint16(b, uint16(len(col.Name)))
+		b = append(b, []byte(col.Name)...)
+		b = append(b, uint8(col.Type))
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(t.FirstPage))
+	return b
+}
+
+// decodeTable is the inverse of encodeTable. It returns ErrCorrupt if b is
+// truncated or malformed.
+func decodeTable(b []byte) (*Table, error) {
+	t := &Table{}
+	t.Columns = make([]Column, 0)
+	if len(b) < 2 {
+		return nil, ErrCorrupt
+	}
+	lenTableName := int(binary.LittleEndian.Uint16(b))
+	b = b[2:]
+	if len(b) < lenTableName {
+		return nil, ErrCorrupt
+	}
+	t.Name = string(b[0:lenTableName])
+	b = b[lenTableName:]
+	if len(b) < 2 {
+		return nil, ErrCorrupt
+	}
+	NumCols := binary.LittleEndian.Uint16(b)
+	b = b[2:]
+	for i := 0; i < int(NumCols); i++ { // Wow pay attention here or u will overflow
+		if len(b) < 2 {
+			return nil, ErrCorrupt
+		}
+		lenColName := int(binary.LittleEndian.Uint16(b))
+		b = b[2:]
+		if len(b) < lenColName {
+			return nil, ErrCorrupt
+		}
+		colName := string(b[0:lenColName])
+		b = b[lenColName:]
+		if len(b) < 1 {
+			return nil, ErrCorrupt
+		}
+		colType := b[0]
+		b = b[1:]
+		t.Columns = append(t.Columns, Column{Name: colName, Type: types.Type(colType)})
+	}
+	if len(b) < 4 {
+		return nil, ErrCorrupt
+	}
+	t.FirstPage = page.ID(binary.LittleEndian.Uint32(b))
+	return t, nil
+}
+func validateSchema(name string, columns []Column) error {
+
+	if name == "" || len(name) > 65535 || len(columns) == 0 {
+		return ErrInvalidSchema
+	}
+	seen := make(map[string]bool)
+	for _, col := range columns {
+		if len(col.Name) == 0 || len(col.Name) > 65535 || col.Type == types.Invalid {
+			return ErrInvalidSchema
+		}
+		if _, ok := seen[col.Name]; ok {
+			return ErrInvalidSchema
+		}
+		seen[col.Name] = true
+	}
+	return nil
+}

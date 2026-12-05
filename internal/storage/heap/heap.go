@@ -44,6 +44,32 @@ func New(pool *buffer.Pool) (*File, error) {
 	return fileheap, nil
 }
 
+// FirstPage returns the first page of the heap file. It is what must be stored
+// to reopen the file later with Open.
+func (f *File) FirstPage() page.ID { return f.firstPage }
+
+// Open reopens an existing heap file whose first page is firstPage.
+// It walks the chain of pages (NextPage) to find the last one, which is where
+// Insert appends; the file itself is not read, only the page headers.
+func Open(pool *buffer.Pool, firstPage page.ID) (*File, error) {
+	id := firstPage
+	for {
+		p, err := pool.FetchPage(id)
+		if err != nil {
+			return nil, err
+		}
+		h, err := p.Header()
+		_ = pool.Unpin(id, false) // release right away: one page pinned at a time
+		if err != nil {
+			return nil, err
+		}
+		if h.NextPage == page.InvalidID {
+			return &File{pool: pool, firstPage: firstPage, lastPage: id}, nil
+		}
+		id = h.NextPage
+	}
+}
+
 // Insert stores tuple in a page with enough room (adding a page if needed)
 // and returns its RID. It returns ErrTupleTooLarge if the tuple can never fit.
 func (f *File) Insert(tuple []byte) (RID, error) {

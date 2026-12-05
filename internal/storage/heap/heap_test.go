@@ -337,3 +337,172 @@ func TestGetReturnsACopy(t *testing.T) {
 		t.Error("modifier le résultat de Get a modifié la page")
 	}
 }
+
+// TestOpenEmptyHeapThenInsert : rouvrir un heap qui ne contient aucun tuple.
+//
+//	Open doit trouver lastPage == firstPage (la seule page de la chaîne), pas
+//	page.InvalidID : sinon le premier Insert échoue en cherchant la page InvalidID.
+func TestOpenEmptyHeapThenInsert(t *testing.T) {
+	f, pool := newFile(t, 3)
+	g, err := Open(pool, f.firstPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.firstPage != f.firstPage || g.lastPage != f.firstPage {
+		t.Errorf("first/last = %d/%d, want %d/%d", g.firstPage, g.lastPage, f.firstPage, f.firstPage)
+	}
+	rid, err := g.Insert([]byte("x"))
+	if err != nil {
+		t.Fatalf("Insert après Open : %v", err)
+	}
+	if got, err := g.Get(rid); err != nil || string(got) != "x" {
+		t.Errorf("Get = %q, %v", got, err)
+	}
+}
+
+// TestOpenFindsLastPage : sur un heap de plusieurs pages, Open retrouve la
+// dernière page de la chaîne (celle où NextPage == InvalidID).
+//
+//	Après Open, un Insert supplémentaire s'ajoute à la fin : le scan rend les 30
+//	anciens tuples puis le nouveau, dans l'ordre.
+func TestOpenFindsLastPage(t *testing.T) {
+	f, pool := newFile(t, 4)
+	insertN(t, f, 30)
+	g, err := Open(pool, f.firstPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.lastPage != f.lastPage {
+		t.Fatalf("lastPage = %d, want %d", g.lastPage, f.lastPage)
+	}
+	for i := 30; i < 40; i++ {
+		if _, err := g.Insert(makeTuple(i)); err != nil {
+			t.Fatalf("Insert(%d) : %v", i, err)
+		}
+	}
+	_, tuples := scanAll(t, g)
+	if len(tuples) != 40 {
+		t.Fatalf("scan = %d tuples, want 40", len(tuples))
+	}
+	for i, tuple := range tuples {
+		if !bytes.Equal(tuple, makeTuple(i)) {
+			t.Errorf("tuple %d incorrect", i)
+		}
+	}
+}
+
+// TestOpenLastPageWithoutLiveTuples : la dernière page de la chaîne ne contient
+// plus aucun tuple vivant (tous supprimés). Open doit quand même la désigner
+// comme lastPage : si on prenait la dernière page "qui a des tuples", le prochain
+// débordement écraserait son NextPage et casserait la chaîne.
+func TestOpenLastPageWithoutLiveTuples(t *testing.T) {
+	f, pool := newFile(t, 4)
+	rids := insertN(t, f, 30)
+	last := f.lastPage
+	kept := 0
+	for i, rid := range rids {
+		if rid.Page == last {
+			if err := f.Delete(rid); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		kept = i + 1 // les tuples gardés sont les premiers, dans l'ordre
+	}
+	if kept == 0 || kept == 30 {
+		t.Fatalf("le scénario suppose plusieurs pages (kept = %d)", kept)
+	}
+
+	g, err := Open(pool, f.firstPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.lastPage != last {
+		t.Fatalf("lastPage = %d, want %d (page vide mais bien dernière)", g.lastPage, last)
+	}
+	// On remplit au-delà de la page vide pour forcer un nouveau chaînage.
+	for i := 100; i < 130; i++ {
+		if _, err := g.Insert(makeTuple(i)); err != nil {
+			t.Fatalf("Insert(%d) : %v", i, err)
+		}
+	}
+	_, tuples := scanAll(t, g)
+	if len(tuples) != kept+30 {
+		t.Fatalf("scan = %d tuples, want %d (chaîne cassée ?)", len(tuples), kept+30)
+	}
+	for i, tuple := range tuples {
+		want := makeTuple(i)
+		if i >= kept {
+			want = makeTuple(100 + i - kept)
+		}
+		if !bytes.Equal(tuple, want) {
+			t.Errorf("tuple %d incorrect", i)
+		}
+	}
+}
+
+// TestOpenAfterRestart : vraie réouverture. On écrit, on vide le pool sur disque,
+// on ferme le fichier, puis on le rouvre avec un NOUVEAU disk manager et un NOUVEAU
+// pool : Open(pool, firstPage) retrouve toutes les lignes.
+func TestOpenAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	dm, err := disk.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := buffer.New(dm, 4)
+	f, err := New(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertN(t, f, 30)
+	if err := pool.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := dm.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dm2, err := disk.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dm2.Close() }()
+	g, err := Open(buffer.New(dm2, 4), f.firstPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tuples := scanAll(t, g)
+	if len(tuples) != 30 {
+		t.Fatalf("scan = %d tuples, want 30", len(tuples))
+	}
+	for i, tuple := range tuples {
+		if !bytes.Equal(tuple, makeTuple(i)) {
+			t.Errorf("tuple %d incorrect", i)
+		}
+	}
+}
+
+// TestOpenNoPinLeak : Open lit les headers d'une table plus grande que le pool
+// (3 frames, ~8 pages) en n'épinglant qu'une page à la fois, et n'en laisse
+// aucune épinglée.
+func TestOpenNoPinLeak(t *testing.T) {
+	const poolSize = 3
+	f, pool := newFile(t, poolSize)
+	insertN(t, f, 60)
+	if _, err := Open(pool, f.firstPage); err != nil {
+		t.Fatal(err)
+	}
+	assertNoPinLeak(t, pool, poolSize)
+}
+
+// TestOpenUnknownPage : une première page qui n'existe pas -> erreur, et aucune
+// page n'est restée épinglée.
+func TestOpenUnknownPage(t *testing.T) {
+	const poolSize = 3
+	_, pool := newFile(t, poolSize)
+	if _, err := Open(pool, 9999); err == nil {
+		t.Error("Open d'une page inexistante doit renvoyer une erreur")
+	}
+	assertNoPinLeak(t, pool, poolSize)
+}
