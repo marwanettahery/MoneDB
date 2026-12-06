@@ -130,17 +130,18 @@ func (e *Executor) execInsert(s *ast.InsertStmt) (*Result, error) {
 // (catalog.ErrTableNotFound), resolves the select list with projection, scans
 // the heap (heap.Scan), decodes each tuple (row.Decode) and keeps the selected
 // columns, in the order of the select list. It must close the iterator and
-// check its error. A WHERE clause returns ErrUnsupported for now.
+// check its error.
+//
+// With a WHERE clause, a decoded row is kept only if matches(table, s.Where,
+// values) is true; the condition sees the whole row, not only the selected
+// columns (SELECT name FROM users WHERE id = 2 is fine). An error of matches
+// stops the statement.
 func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 	result := &Result{}
 	result.Rows = make([][]types.Value, 0)
 	table, err := e.cat.GetTable(s.Table)
 	if err != nil {
 		return nil, err
-	}
-	// WHERE is not supported yet: fail now, before reading the table
-	if s.Where != nil {
-		return nil, ErrUnsupported
 	}
 	// resolve the select list before reading: an unknown column fails right away
 	names, indexes, err := projection(table, s.Columns)
@@ -159,6 +160,15 @@ func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 		values, err := row.Decode(schema, EncodedTuple)
 		if err != nil {
 			return nil, err
+		}
+		if s.Where != nil {
+			ok, err := matches(table, s.Where, values)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
 		}
 		buffer = append(buffer, values)
 	}

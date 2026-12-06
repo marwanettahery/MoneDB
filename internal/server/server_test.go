@@ -90,6 +90,9 @@ func TestExecuteSQL(t *testing.T) {
 		{"SELECT id, name FROM users", " id | name\n----+-------\n 1  | alice\n 2  | bob\n 3  | carol\n(3 rows)"},
 		{"SELECT * FROM users", " id | name  | active\n----+-------+--------\n 1  | alice | true\n 2  | bob   | false\n 3  | carol | NULL\n(3 rows)"},
 		{"select name from users", " name\n-------\n alice\n bob\n carol\n(3 rows)"},
+		{"SELECT name FROM users WHERE id >= 2", " name\n-------\n bob\n carol\n(2 rows)"},
+		{"SELECT id FROM users WHERE active", " id\n----\n 1\n(1 row)"},
+		{"SELECT id FROM users WHERE name = 'zed'", " id\n----\n(0 rows)"},
 	}
 	for _, st := range steps {
 		if got := s.execute(st.query); got != st.want {
@@ -121,7 +124,6 @@ func TestExecuteErrors(t *testing.T) {
 		"INSERT INTO t VALUES (1, 2)",   // wrong number of values
 		"CREATE TABLE t (b INT)",        // table already exists
 		"DROP TABLE t",                  // not implemented
-		"SELECT a FROM t WHERE a = 1",   // WHERE is not evaluated yet
 	}
 	for _, q := range queries {
 		got := s.execute(q)

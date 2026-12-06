@@ -412,7 +412,6 @@ func TestSelectErrors(t *testing.T) {
 		{"unknown table", selectFrom("nope"), catalog.ErrTableNotFound},
 		{"unknown column", selectFrom("users", col("nope")), ErrUnknownColumn},
 		{"unknown column next to *", selectFrom("users", &ast.Star{}, col("nope")), ErrUnknownColumn},
-		{"where clause", &ast.SelectStmt{Columns: star(), Table: "users", Where: &ast.BinaryExpr{Op: "=", Left: col("id"), Right: lit(int64(1))}}, ErrUnsupported},
 		{"literal in the select list", selectFrom("users", lit(int64(1))), ErrUnsupported},
 	}
 	for _, tt := range tests {
