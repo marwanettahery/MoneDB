@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"os"
@@ -27,9 +28,21 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := server.New(server.Config{Addr: *addr, DataDir: *dataDir}, logger)
-	if err := srv.ListenAndServe(ctx); err != nil {
-		logger.Error("server stopped with error", "err", err)
+	srv, err := server.New(server.Config{Addr: *addr, DataDir: *dataDir}, logger)
+	if err != nil {
+		logger.Error("cannot open the database", "dir", *dataDir, "err", err)
+		stop()
+		os.Exit(1) //nolint:gocritic // stop() is called explicitly above
+	}
+
+	serveErr := srv.ListenAndServe(ctx)
+	// Close flushes the buffer pool: without it, the last writes are lost.
+	if err := srv.Close(); err != nil {
+		logger.Error("cannot close the database", "err", err)
+		serveErr = errors.Join(serveErr, err)
+	}
+	if serveErr != nil {
+		logger.Error("server stopped with error", "err", serveErr)
 		stop()
 		os.Exit(1) //nolint:gocritic // stop() is called explicitly above
 	}

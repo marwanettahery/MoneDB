@@ -41,11 +41,17 @@ func main() {
 			fmt.Fprintf(os.Stderr, "monesql: write: %v\n", err)
 			return
 		}
-		resp, err := reply.ReadString('\n')
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "monesql: read: %v\n", err)
-			return
+		// A response is made of several lines and ends with an empty line.
+		for {
+			resp, err := reply.ReadString('\n')
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "monesql: read: %v\n", err)
+				return
+			}
+			if resp == "\n" {
+				break
+			}
+			fmt.Print(resp)
 		}
-		fmt.Print(resp)
 	}
 }

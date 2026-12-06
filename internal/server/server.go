@@ -12,9 +12,24 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
+	"github.com/marwanettahery/MoneDB/internal/catalog"
+	"github.com/marwanettahery/MoneDB/internal/executor"
+	"github.com/marwanettahery/MoneDB/internal/sql/ast"
 	"github.com/marwanettahery/MoneDB/internal/sql/parser"
+	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
+	"github.com/marwanettahery/MoneDB/internal/storage/disk"
+)
+
+const (
+	// dbFileName is the name of the database file inside Config.DataDir.
+	dbFileName = "monedb.db"
+	// poolSize is the number of pages kept in memory by the buffer pool.
+	poolSize = 64
 )
 
 // Config holds the server settings.
@@ -23,18 +38,63 @@ type Config struct {
 	DataDir string
 }
 
-// Server is a MoneDB TCP server.
+// Server is a MoneDB TCP server. It owns the database: the file on disk, the
+// buffer pool, the catalog (inside the executor) and the executor itself.
 type Server struct {
 	cfg    Config
 	logger *slog.Logger
+
+	disk *disk.Manager
+	pool *buffer.Pool
+	exec *executor.Executor
+
+	// mu serializes the statements: the heap files are not safe for
+	// concurrent use, so two clients must never execute at the same time.
+	mu sync.Mutex
 }
 
-// New creates a server.
-func New(cfg Config, logger *slog.Logger) *Server {
-	return &Server{cfg: cfg, logger: logger}
+// New opens the database stored in cfg.DataDir and returns a server for it.
+//
+// It opens the file <DataDir>/monedb.db with disk.Open (created if it does not
+// exist), wraps it in a buffer pool of poolSize pages, opens the catalog on
+// that pool and builds the executor. On any error, the file it already opened
+// is closed before the error is returned.
+func New(cfg Config, logger *slog.Logger) (*Server, error) {
+	dm, err := disk.Open(filepath.Join(cfg.DataDir, dbFileName))
+	if err != nil {
+		return nil, err
+	}
+	pool := buffer.New(dm, poolSize)
+	cat, err := catalog.Open(pool)
+	if err != nil {
+		_ = dm.Close() // the file is open: do not leak it
+		return nil, err
+	}
+	return &Server{
+		cfg:    cfg,
+		logger: logger,
+		disk:   dm,
+		pool:   pool,
+		exec:   executor.New(cat),
+	}, nil
 }
 
-// ListenAndServe listens on cfg.Addr and serves connections until ctx is canceled.
+// Close makes the database durable and releases it: it writes every dirty page
+// of the buffer pool to disk (FlushAll), then closes the file. It must be
+// called once, after ListenAndServe has returned.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	flushErr := s.pool.FlushAll()
+	closeErr := s.disk.Close()
+	return errors.Join(flushErr, closeErr)
+
+}
+
+// ListenAndServe listens on cfg.Addr (TCP) and serves the connections until ctx
+// is canceled. The listening itself uses ctx (net.ListenConfig.Listen); if it
+// fails the error is wrapped as "listen <addr>: <err>". Once listening, it logs
+// the address actually bound (useful with port 0) and hands over to Serve.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", s.cfg.Addr)
@@ -42,29 +102,41 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		return fmt.Errorf("listen %s: %w", s.cfg.Addr, err)
 	}
 	s.logger.Info("MoneDB listening", "addr", ln.Addr().String(), "data", s.cfg.DataDir)
+	return s.Serve(ctx, ln)
+}
 
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
+// Serve accepts the connections of ln, one goroutine per client running handle,
+// until ctx is canceled. It owns ln and always closes it.
+//
+//   - When ctx is canceled, Accept must stop: close ln from a goroutine that
+//     waits for ctx.Done(), or use context.AfterFunc.
+//   - Serve returns nil on a cancellation (or when ln was closed, errors.Is
+//     net.ErrClosed), and only after every handler has returned: use a
+//     sync.WaitGroup (Add before starting the goroutine, Done when it ends).
+//   - Any other Accept error is logged and the loop goes on.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	// When ctx is canceled, close the listener: this unblocks Accept below.
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
+	defer func() { _ = ln.Close() }() // Serve owns ln, whatever the way out
 
+	// Deferred calls run in reverse order: the listener is closed first, then
+	// Wait blocks until every handler is over.
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
 	for {
-		conn, err := ln.Accept()
+		conn, err := ln.Accept() // blocks until a client connects
 		if err != nil {
-			if ctx.Err() != nil {
-				s.logger.Info("shutting down")
+			// A wanted stop (ctx canceled, or listener closed): not an error.
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
+			// Anything else: log it and keep serving.
 			s.logger.Warn("accept failed", "err", err)
 			continue
 		}
-		wg.Add(1)
+		wg.Add(1) // before the go statement, never inside it
 		go func() {
 			defer wg.Done()
 			s.handle(ctx, conn)
@@ -72,34 +144,118 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 }
 
+// handle serves one client until it leaves or ctx is canceled: read one query
+// per line (bufio.Scanner), run it with execute and write the response
+// followed by an empty line. conn is always closed when handle returns.
+//
+//   - A client blocked in Scan must be unblocked when ctx is canceled: close
+//     conn when ctx is done.
+//   - No goroutine may outlive the connection: if you start one for that, it
+//     must stop as soon as handle returns, even if ctx is still alive
+//     (context.AfterFunc and its stop function do exactly that).
+//   - A failed write ends the connection.
 func (s *Server) handle(ctx context.Context, conn net.Conn) {
+	// A response can span several lines (a SELECT), so it is followed by an
+	// empty line that tells the client it is over:
+	//   fmt.Fprintf(conn, "%s\n\n", resp)
 	defer conn.Close()
-	log := s.logger.With("remote", conn.RemoteAddr().String())
-	log.Info("client connected")
-
-	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
-	}()
-
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop() // Cancel the promise
 	scanner := bufio.NewScanner(conn)
 	for scanner.Scan() {
-		query := scanner.Text()
-		resp := s.execute(query)
-		if _, err := fmt.Fprintln(conn, resp); err != nil {
-			log.Warn("write failed", "err", err)
+		query := scanner.Text() // le separateur par defaut qui est \n
+		if _, err := fmt.Fprintf(conn, "%s\n\n", s.execute(query)); err != nil {
 			return
 		}
 	}
-	log.Info("client disconnected")
 }
 
-// execute runs one SQL statement and returns a one-line response.
+// execute runs one SQL statement and returns the text to send back to the
+// client, without trailing newline. It parses the query, runs it with the
+// executor (one statement at a time, under s.mu) and formats the outcome with
+// formatResult. Any error, from the parser or the executor, becomes the single
+// line "ERROR: <message>"; execute itself never fails.
 func (s *Server) execute(query string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	stmt, err := parser.Parse(query)
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
-	// TODO: planner -> executor -> storage.
-	return fmt.Sprintf("OK (parsed %T, execution not implemented yet)", stmt)
+	res, err := s.exec.Execute(stmt)
+	if err != nil {
+		return "ERROR: " + err.Error()
+	}
+	return formatResult(stmt, res)
+
+}
+
+// formatResult turns the result of stmt into the text shown to the client.
+//
+//   - CREATE TABLE gives "CREATE TABLE".
+//
+//   - INSERT gives "INSERT <n>", n being res.Affected.
+//
+//   - SELECT gives a table in the style of psql, columns padded to the width of
+//     their widest cell (header included), the last column not padded:
+//
+//     id | name
+//     ----+-------
+//     1  | alice
+//     2  | bob
+//     (2 rows)
+//
+// Every line of the table starts with a space (so none is ever empty), the
+// separator line is made of '-' (width+2 per column) joined by '+', and the
+// footer is "(1 row)" or "(n rows)", "(0 rows)" included. Values are displayed
+// with types.Value.String, so NULL shows as NULL.
+func formatResult(stmt ast.Statement, res *executor.Result) string {
+	switch stmt.(type) {
+	case *ast.CreateTableStmt:
+		return "CREATE TABLE"
+	case *ast.InsertStmt:
+		return "INSERT " + strconv.Itoa(res.Affected)
+	}
+
+	// SELECT: first turn every cell into text, and find the width of each column.
+	widths := make([]int, len(res.Columns))
+	for i, name := range res.Columns {
+		widths[i] = len(name)
+	}
+	cells := make([][]string, len(res.Rows))
+	for r, row := range res.Rows {
+		cells[r] = make([]string, len(row))
+		for c, v := range row {
+			cells[r][c] = v.String()
+			widths[c] = max(widths[c], len(cells[r][c]))
+		}
+	}
+
+	// line renders one line of the table: every cell but the last is padded.
+	line := func(values []string) string {
+		parts := make([]string, len(values))
+		for i, v := range values {
+			if i < len(values)-1 {
+				v += strings.Repeat(" ", widths[i]-len(v))
+			}
+			parts[i] = v
+		}
+		return " " + strings.Join(parts, " | ")
+	}
+
+	separators := make([]string, len(widths))
+	for i, w := range widths {
+		separators[i] = strings.Repeat("-", w+2)
+	}
+
+	lines := []string{line(res.Columns), strings.Join(separators, "+")}
+	for _, row := range cells {
+		lines = append(lines, line(row))
+	}
+	if len(cells) == 1 {
+		lines = append(lines, "(1 row)")
+	} else {
+		lines = append(lines, "("+strconv.Itoa(len(cells))+" rows)")
+	}
+	return strings.Join(lines, "\n")
 }
