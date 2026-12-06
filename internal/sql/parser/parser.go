@@ -112,7 +112,7 @@ func (p *parser) selectStmt() (*ast.SelectStmt, error) {
 	s.Table = tbl.Value
 
 	if p.accept(lexer.Keyword, "WHERE") {
-		if s.Where, err = p.comparison(); err != nil {
+		if s.Where, err = p.expr(); err != nil {
 			return nil, err
 		}
 	}
@@ -318,7 +318,91 @@ var comparisonOps = map[lexer.Kind]bool{
 	lexer.Eq: true, lexer.NotEq: true, lexer.Lt: true, lexer.Lte: true, lexer.Gt: true, lexer.Gte: true,
 }
 
-// comparison parses <primary> [<op> <primary>]. TODO: AND/OR, precedence, arithmetic.
+// A condition (the WHERE clause) is parsed by four functions, one per level of
+// priority, from the loosest to the tightest:
+//
+//	expr       := andExpr { OR andExpr }
+//	andExpr    := notExpr { AND notExpr }
+//	notExpr    := NOT notExpr | term
+//	term       := ( expr ) | comparison
+//	comparison := primary [ <op> primary ]
+//
+// Each level calls the next one for its operands, so the tighter operator
+// groups first: a OR b AND c is a OR (b AND c), and NOT a AND b is (NOT a) AND b.
+// AND and OR are left-associative: a AND b AND c is (a AND b) AND c.
+
+// expr parses a whole condition: andExpr { OR andExpr }. OR has the lowest
+// priority. Every OR gives an *ast.BinaryExpr{Op: "OR"} whose Left is what was
+// built so far (left-associative). It is the entry point: selectStmt calls it
+// after WHERE, and it is what a parenthesis calls again.
+func (p *parser) expr() (ast.Expr, error) {
+	left, err := p.andExpr()
+	if err != nil {
+		return nil, err
+	}
+	for p.accept(lexer.Keyword, "OR") {
+		right, err := p.andExpr()
+		if err != nil {
+			return nil, err
+		}
+		left = &ast.BinaryExpr{Op: "OR", Left: left, Right: right}
+	}
+	return left, nil
+}
+
+// andExpr parses notExpr { AND notExpr } and builds *ast.BinaryExpr{Op: "AND"},
+// left-associative, like expr does for OR.
+func (p *parser) andExpr() (ast.Expr, error) {
+	left, err := p.notExpr()
+	if err != nil {
+		return nil, err
+	}
+	for p.accept(lexer.Keyword, "AND") {
+		right, err := p.notExpr()
+		if err != nil {
+			return nil, err
+		}
+		left = &ast.BinaryExpr{Op: "AND", Left: left, Right: right}
+	}
+	return left, nil
+}
+
+// notExpr parses NOT notExpr | term. Each NOT gives an *ast.NotExpr, so NOT NOT a
+// is NotExpr{NotExpr{a}}. NOT binds tighter than AND: NOT a = 1 AND b = 2 is
+// (NOT a = 1) AND (b = 2).
+func (p *parser) notExpr() (ast.Expr, error) {
+	if p.accept(lexer.Keyword, "NOT") {
+		e, err := p.notExpr()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.NotExpr{Expr: e}, nil
+	}
+	return p.term()
+}
+
+// term parses ( expr ) | comparison. The parenthesis returns the inner
+// expression itself, no node is added for it: (a = 1) is the same AST as a = 1.
+// A missing closing parenthesis, or an empty one, is a syntax error.
+func (p *parser) term() (ast.Expr, error) {
+	if p.cur().Kind == lexer.LParen {
+		if _, err := p.expect(lexer.LParen, ""); err != nil {
+			return nil, err
+		}
+		e, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.RParen, ""); err != nil {
+			return nil, err
+		}
+		return e, nil
+	}
+	return p.comparison()
+}
+
+// comparison parses <primary> [<op> <primary>]. It is the last level of a
+// condition, called by term.
 func (p *parser) comparison() (ast.Expr, error) {
 	left, err := p.primary()
 	if err != nil {

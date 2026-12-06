@@ -164,7 +164,7 @@ func TestEvalExprErrors(t *testing.T) {
 		{"nil expression", nil, ErrUnsupported},
 		{"int with text", bin("=", col("id"), lit("5")), ErrTypeMismatch},
 		{"ordering on booleans", bin("<", col("active"), lit(true)), ErrUnsupported},
-		{"unknown operator", bin("AND", lit(true), lit(true)), ErrUnsupported},
+		{"unknown operator", bin("+", lit(int64(1)), lit(int64(2))), ErrUnsupported},
 	}
 	for _, tt := range tests {
 		if _, err := evalExpr(table, tt.expr, row); !errors.Is(err, tt.want) {
@@ -377,4 +377,213 @@ func parseSelect(t *testing.T, sql string) ast.Statement {
 		t.Fatalf("Parse(%q): %v", sql, err)
 	}
 	return stmt
+}
+
+// --- AND / OR / NOT ----------------------------------------------------------
+
+func TestLogicValues(t *testing.T) {
+	vals3 := []types.Value{vTrue, vFalse, vNull}
+	names := []string{"true", "false", "NULL"}
+	// rows: left operand; columns: right operand, in the order true, false, NULL
+	and := [3][3]types.Value{
+		{vTrue, vFalse, vNull},
+		{vFalse, vFalse, vFalse},
+		{vNull, vFalse, vNull},
+	}
+	or := [3][3]types.Value{
+		{vTrue, vTrue, vTrue},
+		{vTrue, vFalse, vNull},
+		{vTrue, vNull, vNull},
+	}
+	for i, l := range vals3 {
+		for j, r := range vals3 {
+			got, err := logicValues("AND", l, r)
+			if err != nil || got != and[i][j] {
+				t.Errorf("%s AND %s = %v, %v; want %v", names[i], names[j], got, err, and[i][j])
+			}
+			got, err = logicValues("OR", l, r)
+			if err != nil || got != or[i][j] {
+				t.Errorf("%s OR %s = %v, %v; want %v", names[i], names[j], got, err, or[i][j])
+			}
+		}
+	}
+}
+
+func TestLogicValuesErrors(t *testing.T) {
+	i := types.NewInt(1)
+	s := types.NewText("x")
+	tests := []struct {
+		name string
+		op   string
+		l, r types.Value
+		want error
+	}{
+		{"INT AND bool", "AND", i, vTrue, ErrTypeMismatch},
+		{"bool AND INT", "AND", vTrue, i, ErrTypeMismatch},
+		{"TEXT OR bool", "OR", s, vTrue, ErrTypeMismatch},
+		{"NULL OR INT", "OR", vNull, i, ErrTypeMismatch},
+		// the types are checked before the truth table: false AND 1 is not false
+		{"false AND INT", "AND", vFalse, i, ErrTypeMismatch},
+		{"true OR TEXT", "OR", vTrue, s, ErrTypeMismatch},
+		{"unknown operator", "XOR", vTrue, vTrue, ErrUnsupported},
+		{"comparison operator", "=", vTrue, vTrue, ErrUnsupported},
+	}
+	for _, tt := range tests {
+		if _, err := logicValues(tt.op, tt.l, tt.r); !errors.Is(err, tt.want) {
+			t.Errorf("%s: err = %v, want %v", tt.name, err, tt.want)
+		}
+	}
+}
+
+func TestNotValue(t *testing.T) {
+	tests := []struct{ in, want types.Value }{
+		{vTrue, vFalse},
+		{vFalse, vTrue},
+		{vNull, vNull},
+	}
+	for _, tt := range tests {
+		if got, err := notValue(tt.in); err != nil || got != tt.want {
+			t.Errorf("NOT %v = %v, %v; want %v", tt.in, got, err, tt.want)
+		}
+	}
+	for _, v := range []types.Value{types.NewInt(1), types.NewText("x")} {
+		if _, err := notValue(v); !errors.Is(err, ErrTypeMismatch) {
+			t.Errorf("NOT %v: err = %v, want ErrTypeMismatch", v, err)
+		}
+	}
+}
+
+func not(e ast.Expr) ast.Expr { return &ast.NotExpr{Expr: e} }
+
+func TestEvalExprLogic(t *testing.T) {
+	table := usersTable(t)
+	row := vals(types.NewInt(5), types.NewText("bob"), vTrue)
+	nullRow := vals(types.NewInt(6), vNull, vNull)
+
+	idGt3 := bin(">", col("id"), lit(int64(3)))
+	idGt9 := bin(">", col("id"), lit(int64(9)))
+	nameBob := bin("=", col("name"), lit("bob"))
+
+	tests := []struct {
+		name string
+		expr ast.Expr
+		row  []types.Value
+		want types.Value
+	}{
+		{"true AND true", bin("AND", idGt3, nameBob), row, vTrue},
+		{"true AND false", bin("AND", idGt3, idGt9), row, vFalse},
+		{"false OR true", bin("OR", idGt9, nameBob), row, vTrue},
+		{"false OR false", bin("OR", idGt9, idGt9), row, vFalse},
+		{"NOT true", not(idGt3), row, vFalse},
+		{"NOT false", not(idGt9), row, vTrue},
+		{"NOT NOT", not(not(idGt3)), row, vTrue},
+		{"a boolean column is a condition", bin("AND", col("active"), idGt3), row, vTrue},
+		{"NOT on a boolean column", not(col("active")), row, vFalse},
+		{"nested", bin("OR", idGt9, bin("AND", nameBob, not(idGt9))), row, vTrue},
+		// NULL: name is NULL in nullRow, so name = 'bob' is NULL
+		{"NULL AND true", bin("AND", nameBob, idGt3), nullRow, vNull},
+		{"NULL AND false", bin("AND", nameBob, idGt9), nullRow, vFalse},
+		{"NULL OR true", bin("OR", nameBob, idGt3), nullRow, vTrue},
+		{"NULL OR false", bin("OR", nameBob, idGt9), nullRow, vNull},
+		{"NOT NULL", not(nameBob), nullRow, vNull},
+	}
+	for _, tt := range tests {
+		got, err := evalExpr(table, tt.expr, tt.row)
+		if err != nil {
+			t.Errorf("%s: unexpected error %v", tt.name, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("%s: = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestEvalExprLogicErrors(t *testing.T) {
+	table := usersTable(t)
+	row := vals(types.NewInt(5), types.NewText("bob"), vTrue)
+	unknown := bin("=", col("zzz"), lit(int64(1)))
+
+	tests := []struct {
+		name string
+		expr ast.Expr
+		want error
+	}{
+		// both sides are always evaluated: the left side does not hide an error on the right
+		{"false AND unknown column", bin("AND", lit(false), unknown), ErrUnknownColumn},
+		{"true OR unknown column", bin("OR", lit(true), unknown), ErrUnknownColumn},
+		{"unknown column on the left", bin("AND", unknown, lit(true)), ErrUnknownColumn},
+		{"unknown column under NOT", not(unknown), ErrUnknownColumn},
+		{"INT operand", bin("AND", col("id"), lit(true)), ErrTypeMismatch},
+		{"INT under NOT", not(col("id")), ErrTypeMismatch},
+		{"TEXT operand", bin("OR", lit(true), col("name")), ErrTypeMismatch},
+		{"unknown operator", bin("+", lit(int64(1)), lit(int64(2))), ErrUnsupported},
+	}
+	for _, tt := range tests {
+		if _, err := evalExpr(table, tt.expr, row); !errors.Is(err, tt.want) {
+			t.Errorf("%s: err = %v, want %v", tt.name, err, tt.want)
+		}
+	}
+}
+
+func TestSelectWhereLogic(t *testing.T) {
+	e := withFiveUsers(t)
+	// users: 1 alice true, 2 bob false, 3 carol true, 4 dave false, 5 NULL NULL
+
+	tests := []struct {
+		sql  string
+		want []int64
+	}{
+		{"SELECT id FROM users WHERE id > 1 AND id < 4", []int64{2, 3}},
+		{"SELECT id FROM users WHERE id = 1 OR id = 5", []int64{1, 5}},
+		{"SELECT id FROM users WHERE id = 1 and id = 5", nil},
+		{"SELECT id FROM users WHERE id = 1 or id = 5", []int64{1, 5}},
+		// priority: AND before OR. Read as (id = 2 OR id = 3) AND active, it would give [3]
+		{"SELECT id FROM users WHERE id = 2 OR id = 3 AND active", []int64{2, 3}},
+		{"SELECT id FROM users WHERE id = 3 AND active OR id = 2", []int64{2, 3}},
+		{"SELECT id FROM users WHERE (id = 2 OR id = 3) AND active", []int64{3}},
+		{"SELECT id FROM users WHERE NOT active", []int64{2, 4}}, // not 5: NOT NULL is NULL
+		{"SELECT id FROM users WHERE NOT id = 3", []int64{1, 2, 4, 5}},
+		{"SELECT id FROM users WHERE NOT (id = 1 OR id = 2)", []int64{3, 4, 5}},
+		{"SELECT id FROM users WHERE NOT NOT active", []int64{1, 3}},
+		{"SELECT id FROM users WHERE NOT active AND id > 2", []int64{4}},
+		{"SELECT id FROM users WHERE active OR id = 5", []int64{1, 3, 5}}, // NULL OR true is true
+		{"SELECT id FROM users WHERE active AND id = 5", nil},             // NULL AND true is NULL
+		{"SELECT id FROM users WHERE name = 'bob' OR name <> 'bob'", []int64{1, 2, 3, 4}},
+		{"SELECT id FROM users WHERE NOT (name = 'bob')", []int64{1, 3, 4}},
+		{"SELECT id FROM users WHERE id > 0 AND (name = 'bob' OR (name = 'dave' AND NOT active))", []int64{2, 4}},
+		{"SELECT id FROM users WHERE ((id = 1))", []int64{1}},
+		{"SELECT id FROM users WHERE FALSE AND active", nil},
+		{"SELECT id FROM users WHERE TRUE OR active", []int64{1, 2, 3, 4, 5}},
+	}
+	for _, tt := range tests {
+		got := ids(run(t, e, tt.sql))
+		if len(got) == 0 && len(tt.want) == 0 {
+			continue
+		}
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: ids = %v, want %v", tt.sql, got, tt.want)
+		}
+	}
+}
+
+func TestSelectWhereLogicErrors(t *testing.T) {
+	e := withFiveUsers(t)
+	tests := []struct {
+		sql  string
+		want error
+	}{
+		{"SELECT id FROM users WHERE id AND active", ErrTypeMismatch},
+		{"SELECT id FROM users WHERE NOT id", ErrTypeMismatch},
+		{"SELECT id FROM users WHERE 1 AND TRUE", ErrTypeMismatch},
+		{"SELECT id FROM users WHERE id = 1 AND zzz = 2", ErrUnknownColumn},
+		{"SELECT id FROM users WHERE TRUE OR zzz = 2", ErrUnknownColumn},
+		{"SELECT id FROM users WHERE NOT zzz", ErrUnknownColumn},
+	}
+	for _, tt := range tests {
+		stmt := parseSelect(t, tt.sql)
+		if _, err := e.Execute(stmt); !errors.Is(err, tt.want) {
+			t.Errorf("%s: err = %v, want %v", tt.sql, err, tt.want)
+		}
+	}
 }

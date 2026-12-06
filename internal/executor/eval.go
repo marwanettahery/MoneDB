@@ -86,7 +86,11 @@ func compareValues(op string, l, r types.Value) (types.Value, error) {
 //	                   bool a BOOLEAN; any other Go type (float64...) is ErrUnsupported
 //	*ast.ColumnRef  -> the value of that column in row (table.ColumnIndex),
 //	                   ErrUnknownColumn if the table has no such column
-//	*ast.BinaryExpr -> evalExpr of both sides, then compareValues with its Op
+//	*ast.BinaryExpr -> evalExpr of both sides, then logicValues if its Op is "AND"
+//	                   or "OR", compareValues for any other Op. Both sides are
+//	                   always evaluated, even when the left one already decides
+//	                   (FALSE AND zzz = 1 is ErrUnknownColumn).
+//	*ast.NotExpr    -> evalExpr of its Expr, then notValue
 //	anything else   -> ErrUnsupported (a *ast.Star, a nil expression...)
 //
 // The errors of the sub-expressions are returned as they are.
@@ -100,6 +104,9 @@ func evalExpr(table *catalog.Table, e ast.Expr, row []types.Value) (types.Value,
 		right, err := evalExpr(table, x.Right, row)
 		if err != nil {
 			return types.Value{}, err
+		}
+		if x.Op == "AND" || x.Op == "OR" {
+			return logicValues(x.Op, left, right)
 		}
 		return compareValues(x.Op, left, right)
 	case *ast.ColumnRef:
@@ -122,6 +129,13 @@ func evalExpr(table *catalog.Table, e ast.Expr, row []types.Value) (types.Value,
 		default:
 			return types.Value{}, ErrUnsupported
 		}
+	case *ast.NotExpr:
+		v, err := evalExpr(table, x.Expr, row)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return notValue(v)
+
 	default:
 		return types.Value{}, ErrUnsupported
 	}
@@ -149,4 +163,56 @@ func matches(table *catalog.Table, where ast.Expr, row []types.Value) (bool, err
 		return false, ErrTypeMismatch // a condition must be a BOOLEAN
 	}
 	return v.Bool(), nil
+}
+
+// logicValues applies the logical operator op ("AND" or "OR") to l and r, with
+// the three-valued logic of SQL, and returns a BOOLEAN value or NULL.
+//
+// Each operand must be a BOOLEAN or NULL, else ErrTypeMismatch (WHERE id AND
+// active, with id an INT); this is checked on both operands first. An op that
+// is neither "AND" nor "OR" gives ErrUnsupported.
+//
+//	AND   true   false  NULL          OR    true   false  NULL
+//	true  true   false  NULL          true  true   true   true
+//	false false  false  false         false true   false  NULL
+//	NULL  NULL   false  NULL          NULL  true   NULL   NULL
+//
+// In words: false wins an AND, true wins an OR, even against NULL; otherwise
+// a NULL makes the result NULL.
+func logicValues(op string, l, r types.Value) (types.Value, error) {
+	if !l.IsNull() && l.Type() != types.Bool {
+		return types.Value{}, ErrTypeMismatch
+	}
+	if !r.IsNull() && r.Type() != types.Bool {
+		return types.Value{}, ErrTypeMismatch
+	}
+	if op != "AND" && op != "OR" {
+		return types.Value{}, ErrUnsupported
+	}
+	if r.IsNull() && l.IsNull() {
+		return types.Null(), nil
+	}
+	var winner bool
+	if op == "OR" {
+		winner = true
+	}
+	if (!l.IsNull() && l.Bool() == winner) || (!r.IsNull() && r.Bool() == winner) {
+		return types.NewBool(winner), nil
+	}
+	if l.IsNull() || r.IsNull() {
+		return types.Null(), nil
+	}
+	return types.NewBool(!winner), nil
+}
+
+// notValue returns NOT v: true gives false, false gives true, NULL gives NULL.
+// Any other type of value gives ErrTypeMismatch.
+func notValue(v types.Value) (types.Value, error) {
+	if v.IsNull() { // every operation on an unknown gives an unknown
+		return types.Null(), nil
+	}
+	if v.Type() != types.Bool {
+		return types.Value{}, ErrTypeMismatch
+	}
+	return types.NewBool(!v.Bool()), nil
 }

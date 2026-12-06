@@ -92,6 +92,8 @@ func TestExecuteSQL(t *testing.T) {
 		{"select name from users", " name\n-------\n alice\n bob\n carol\n(3 rows)"},
 		{"SELECT name FROM users WHERE id >= 2", " name\n-------\n bob\n carol\n(2 rows)"},
 		{"SELECT id FROM users WHERE active", " id\n----\n 1\n(1 row)"},
+		{"SELECT name FROM users WHERE id > 1 AND NOT (name = 'bob')", " name\n-------\n carol\n(1 row)"},
+		{"SELECT id FROM users WHERE id = 1 OR name = 'bob'", " id\n----\n 1\n 2\n(2 rows)"},
 		{"SELECT id FROM users WHERE name = 'zed'", " id\n----\n(0 rows)"},
 	}
 	for _, st := range steps {

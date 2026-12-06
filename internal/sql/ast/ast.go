@@ -44,11 +44,16 @@ type ColumnRef struct{ Name string }
 // Literal is a constant value (number, string, bool or NULL).
 type Literal struct{ Value any }
 
-// BinaryExpr is <Left> <Op> <Right>, e.g. age >= 18.
+// BinaryExpr is <Left> <Op> <Right>. Op is a comparison ("=", "<>", "<", "<=",
+// ">", ">=") as in age >= 18, or a logical operator ("AND", "OR", always upper
+// case) as in age >= 18 AND city = 'Paris'.
 type BinaryExpr struct {
 	Op          string
 	Left, Right Expr
 }
+
+// NotExpr is NOT <Expr>.
+type NotExpr struct{ Expr Expr }
 
 func (*SelectStmt) stmt()      {}
 func (*CreateTableStmt) stmt() {}
@@ -58,3 +63,4 @@ func (*Star) expr()       {}
 func (*ColumnRef) expr()  {}
 func (*Literal) expr()    {}
 func (*BinaryExpr) expr() {}
+func (*NotExpr) expr()    {}
