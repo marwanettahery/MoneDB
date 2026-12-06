@@ -81,6 +81,8 @@ func (p *parser) statement() (ast.Statement, error) {
 		return p.createTableStmt()
 	case p.at(lexer.Keyword, "DELETE"):
 		return p.deleteStmt()
+	case p.at(lexer.Keyword, "UPDATE"):
+		return p.updateStmt()
 	case p.at(lexer.EOF, ""):
 		return nil, p.errorf("empty query")
 	default:
@@ -155,6 +157,80 @@ func (p *parser) deleteStmt() (*ast.DeleteStmt, error) {
 		dltStmt.Where = where
 	}
 	return dltStmt, nil
+
+}
+
+// updateStmt parses
+//
+//	UPDATE <table> SET <assignment> {, <assignment>} [WHERE <expr>]
+//
+// The current token is UPDATE. The assignments are read with assignment, one
+// after the other while there is a comma; at least one is required. The
+// condition is read with expr, as selectStmt and deleteStmt do. Without WHERE
+// the Where field stays nil. It returns a syntax error (p.errorf or the error
+// of expect) for anything else: a missing table (UPDATE SET ...), a missing SET,
+// an empty list, a trailing comma, a WHERE with no condition...
+func (p *parser) updateStmt() (*ast.UpdateStmt, error) {
+	if _, err := p.expect(lexer.Keyword, "UPDATE"); err != nil {
+		return nil, err
+	}
+	updateStmt := &ast.UpdateStmt{}
+	v, err := p.expect(lexer.Ident, "")
+	if err != nil {
+		return nil, err
+	}
+	updateStmt.Table = v.Value
+	if _, err := p.expect(lexer.Keyword, "SET"); err != nil {
+		return nil, err
+	}
+	assSlice := make([]ast.Assignment, 0)
+	for {
+		ass, err := p.assignment()
+		if err != nil {
+			return nil, err
+		}
+		assSlice = append(assSlice, ass)
+		if !p.accept(lexer.Comma, "") {
+			break
+		}
+
+	}
+	updateStmt.Sets = assSlice
+	if p.accept(lexer.Keyword, "WHERE") {
+		where, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		updateStmt.Where = where
+	}
+	return updateStmt, nil
+
+}
+
+// assignment parses one item of a SET list:
+//
+//	<column> = <value>
+//
+// The column is an identifier. The value is read with primary, so it is a
+// literal (5, -5, 'x', TRUE, NULL) or a column name; the parser accepts both,
+// it is the executor that refuses a column. It returns a syntax error for a
+// missing column, a missing "=" or a missing value.
+func (p *parser) assignment() (ast.Assignment, error) {
+	t, err := p.expect(lexer.Ident, "")
+	if err != nil {
+		return ast.Assignment{}, err
+	}
+	ass := ast.Assignment{}
+	ass.Column = t.Value
+	if _, err := p.expect(lexer.Eq, ""); err != nil {
+		return ast.Assignment{}, err
+	}
+	value, err := p.primary()
+	if err != nil {
+		return ast.Assignment{}, err
+	}
+	ass.Value = value
+	return ass, nil
 
 }
 

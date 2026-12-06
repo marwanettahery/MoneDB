@@ -42,6 +42,20 @@ type DeleteStmt struct {
 	Where Expr // nil if absent
 }
 
+// UpdateStmt is: UPDATE <Table> SET <Sets> [WHERE <Where>]. Without a WHERE
+// clause (Where is nil) every row of the table is updated.
+type UpdateStmt struct {
+	Table string
+	Sets  []Assignment // at least one, in the order of the statement
+	Where Expr         // nil if absent
+}
+
+// Assignment is one <Column> = <Value> of the SET list of an UPDATE.
+type Assignment struct {
+	Column string
+	Value  Expr
+}
+
 // Star is the * in SELECT *.
 type Star struct{}
 
@@ -66,6 +80,7 @@ func (*SelectStmt) stmt()      {}
 func (*CreateTableStmt) stmt() {}
 func (*InsertStmt) stmt()      {}
 func (*DeleteStmt) stmt()      {}
+func (*UpdateStmt) stmt()      {}
 
 func (*Star) expr()       {}
 func (*ColumnRef) expr()  {}

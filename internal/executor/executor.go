@@ -8,6 +8,7 @@ import (
 	"github.com/marwanettahery/MoneDB/internal/row"
 	"github.com/marwanettahery/MoneDB/internal/sql/ast"
 	"github.com/marwanettahery/MoneDB/internal/storage/heap"
+	"github.com/marwanettahery/MoneDB/internal/storage/page"
 	"github.com/marwanettahery/MoneDB/internal/types"
 )
 
@@ -38,7 +39,7 @@ type Result struct {
 	// Rows are the returned rows, in storage order (SELECT only). Each row has
 	// one value per entry of Columns. It is empty, not an error, for an empty table.
 	Rows [][]types.Value
-	// Affected is the number of rows inserted (INSERT) or deleted (DELETE).
+	// Affected is the number of rows inserted (INSERT), deleted (DELETE) or updated (UPDATE).
 	Affected int
 }
 
@@ -54,7 +55,7 @@ func New(cat *catalog.Catalog) *Executor {
 }
 
 // Execute runs one statement and returns its result. It dispatches on the
-// statement type to execCreateTable, execInsert, execSelect and execDelete, and returns
+// statement type to execCreateTable, execInsert, execSelect, execDelete and execUpdate, and returns
 // ErrUnsupported for a nil statement or any other type.
 func (e *Executor) Execute(stmt ast.Statement) (*Result, error) {
 	switch s := stmt.(type) {
@@ -66,6 +67,8 @@ func (e *Executor) Execute(stmt ast.Statement) (*Result, error) {
 		return e.execSelect(s)
 	case *ast.DeleteStmt:
 		return e.execDelete(s)
+	case *ast.UpdateStmt:
+		return e.execUpdate(s)
 	default:
 		return nil, ErrUnsupported
 	}
@@ -252,6 +255,121 @@ func matchingRIDs(table *catalog.Table, where ast.Expr) ([]heap.RID, error) {
 	}
 	return rids, nil
 
+}
+
+// execUpdate runs UPDATE table SET column = value [, ...] [WHERE condition].
+//
+// The heap has no way to change a tuple in place (a new value can be longer),
+// so a row is updated by writing its new version and deleting the old one.
+// To never leave the table half updated, the statement works in phases and
+// only the last one writes:
+//
+//  1. look the table up (catalog.ErrTableNotFound) and resolve the SET list
+//     with resolveSets;
+//  2. find the rows to update with matchingRIDs;
+//  3. for each of them, read the tuple (heap.Get), decode it (row.Decode),
+//     apply the SET list with applySets and encode the new row (row.Encode).
+//     A new tuple longer than page.MaxTupleSize can never be stored: return
+//     heap.ErrTupleTooLarge right here. The new tuples are all ready before
+//     the heap is touched, so any error up to this point updates nothing;
+//  4. only then, for each row, insert the new tuple (heap.Insert) and delete the
+//     old one (heap.Delete), in that order: if the insert fails, the old row is
+//     still there.
+//
+// Affected is the number of rows updated: every row matched by the WHERE, even
+// one whose value does not change. A condition that matches nothing is not an
+// error (Affected 0); a row whose condition is NULL is not updated. The new
+// versions are written at the end of the table, so a later SELECT may return
+// the updated rows in another order.
+func (e *Executor) execUpdate(s *ast.UpdateStmt) (*Result, error) {
+	table, err := e.cat.GetTable(s.Table)
+	if err != nil {
+		return nil, err
+	}
+	indexes, values, err := resolveSets(table, s.Sets)
+	if err != nil {
+		return nil, err
+	}
+
+	rids, err := matchingRIDs(table, s.Where)
+	if err != nil {
+		return nil, err
+	}
+	schema := schemaTypes(table)
+	h := table.Heap()
+	newTuples := make([][]byte, 0, len(rids))
+	for _, rid := range rids {
+		old, err := h.Get(rid)
+		if err != nil {
+			return nil, err
+		}
+		oldRow, err := row.Decode(schema, old)
+		if err != nil {
+			return nil, err
+		}
+		buf, err := row.Encode(schema, applySets(oldRow, indexes, values))
+		if err != nil {
+			return nil, err
+		}
+		if len(buf) > page.MaxTupleSize {
+			return nil, heap.ErrTupleTooLarge
+		}
+		newTuples = append(newTuples, buf)
+	}
+	for k, rid := range rids { // phase 2 : écrire
+		// d'abord le nouveau...
+		if _, err := h.Insert(newTuples[k]); err != nil {
+			return nil, err
+		}
+		// ...puis l'ancien
+		if err := h.Delete(rid); err != nil {
+			return nil, err
+		}
+	}
+	return &Result{Affected: len(rids)}, nil
+
+}
+
+// resolveSets resolves the SET list of an UPDATE against table. It returns,
+// for each assignment in order, the index of its column in the table and the
+// value to store, converted with exprToValue for the type of that column.
+//
+// It returns ErrUnknownColumn for a column the table does not have,
+// ErrDuplicateColumn for a column set twice (SET a = 1, a = 2), and the errors
+// of exprToValue: ErrTypeMismatch for a value that does not fit its column
+// (NULL fits any column) and ErrUnsupported for a value that is not a literal
+// (SET a = b is refused for now).
+func resolveSets(table *catalog.Table, sets []ast.Assignment) (indexes []int, values []types.Value, err error) {
+	seen := make(map[string]bool)
+	for _, ass := range sets {
+		index, ok := table.ColumnIndex(ass.Column)
+		if !ok {
+			return nil, nil, ErrUnknownColumn
+		}
+		if seen[ass.Column] {
+			return nil, nil, ErrDuplicateColumn
+		}
+		seen[ass.Column] = true
+		value, err := exprToValue(ass.Value, table.Columns[index].Type)
+		if err != nil {
+			return nil, nil, err
+		}
+		indexes = append(indexes, index)
+		values = append(values, value)
+	}
+	return indexes, values, nil
+}
+
+// applySets returns a copy of row in which the column indexes[i] holds
+// values[i], for every i. The other columns keep their value. row itself is
+// not modified: the caller still needs the old version.
+func applySets(row []types.Value, indexes []int, values []types.Value) []types.Value {
+	res := make([]types.Value, len(row))
+	copy(res, row)
+	for j, index := range indexes {
+		res[index] = values[j]
+	}
+	return res
 }
 
 // columnsFromDefs converts the columns of a CREATE TABLE into catalog columns.
