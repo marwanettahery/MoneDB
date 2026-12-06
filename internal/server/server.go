@@ -196,6 +196,8 @@ func (s *Server) execute(query string) string {
 //
 //   - INSERT gives "INSERT <n>", n being res.Affected.
 //
+//   - DELETE gives "DELETE <n>", n being res.Affected ("DELETE 0" when no row matched).
+//
 //   - SELECT gives a table in the style of psql, columns padded to the width of
 //     their widest cell (header included), the last column not padded:
 //
@@ -211,6 +213,8 @@ func (s *Server) execute(query string) string {
 // with types.Value.String, so NULL shows as NULL.
 func formatResult(stmt ast.Statement, res *executor.Result) string {
 	switch stmt.(type) {
+	case *ast.DeleteStmt:
+		return "DELETE " + strconv.Itoa(res.Affected)
 	case *ast.CreateTableStmt:
 		return "CREATE TABLE"
 	case *ast.InsertStmt:

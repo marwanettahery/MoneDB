@@ -95,6 +95,12 @@ func TestExecuteSQL(t *testing.T) {
 		{"SELECT name FROM users WHERE id > 1 AND NOT (name = 'bob')", " name\n-------\n carol\n(1 row)"},
 		{"SELECT id FROM users WHERE id = 1 OR name = 'bob'", " id\n----\n 1\n 2\n(2 rows)"},
 		{"SELECT id FROM users WHERE name = 'zed'", " id\n----\n(0 rows)"},
+		{"DELETE FROM users WHERE id = 2", "DELETE 1"},
+		{"SELECT id FROM users", " id\n----\n 1\n 3\n(2 rows)"},
+		{"DELETE FROM users WHERE id = 99", "DELETE 0"},
+		{"DELETE FROM users WHERE NOT (id = 1)", "DELETE 1"},
+		{"DELETE FROM users", "DELETE 1"},
+		{"SELECT id FROM users", " id\n----\n(0 rows)"},
 	}
 	for _, st := range steps {
 		if got := s.execute(st.query); got != st.want {
@@ -209,6 +215,8 @@ func TestFormatResult(t *testing.T) {
 		{"create", &ast.CreateTableStmt{}, &executor.Result{}, "CREATE TABLE"},
 		{"insert", &ast.InsertStmt{}, &executor.Result{Affected: 3}, "INSERT 3"},
 		{"insert none", &ast.InsertStmt{}, &executor.Result{}, "INSERT 0"},
+		{"delete", &ast.DeleteStmt{}, &executor.Result{Affected: 2}, "DELETE 2"},
+		{"delete none", &ast.DeleteStmt{}, &executor.Result{}, "DELETE 0"},
 		{
 			"one row", sel,
 			&executor.Result{Columns: []string{"id"}, Rows: rows(row(types.NewInt(42)))},

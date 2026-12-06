@@ -35,6 +35,13 @@ type InsertStmt struct {
 	Rows    [][]Expr
 }
 
+// DeleteStmt is: DELETE FROM <Table> [WHERE <Where>]. Without a WHERE clause
+// (Where is nil) every row of the table is deleted.
+type DeleteStmt struct {
+	Table string
+	Where Expr // nil if absent
+}
+
 // Star is the * in SELECT *.
 type Star struct{}
 
@@ -58,6 +65,7 @@ type NotExpr struct{ Expr Expr }
 func (*SelectStmt) stmt()      {}
 func (*CreateTableStmt) stmt() {}
 func (*InsertStmt) stmt()      {}
+func (*DeleteStmt) stmt()      {}
 
 func (*Star) expr()       {}
 func (*ColumnRef) expr()  {}

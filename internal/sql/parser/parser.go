@@ -13,6 +13,9 @@ import (
 // ErrNotImplemented is returned for statements the parser does not support yet.
 var ErrNotImplemented = errors.New("statement not implemented yet")
 
+// errTODO is returned by the functions that are not implemented yet.
+var errTODO = errors.New("parser: not implemented")
+
 // Parse parses a single SQL statement (a trailing ';' is allowed).
 func Parse(sql string) (ast.Statement, error) {
 	toks, err := lexer.Tokenize(sql)
@@ -76,6 +79,8 @@ func (p *parser) statement() (ast.Statement, error) {
 		return p.insertStmt()
 	case p.at(lexer.Keyword, "CREATE"):
 		return p.createTableStmt()
+	case p.at(lexer.Keyword, "DELETE"):
+		return p.deleteStmt()
 	case p.at(lexer.EOF, ""):
 		return nil, p.errorf("empty query")
 	default:
@@ -117,6 +122,40 @@ func (p *parser) selectStmt() (*ast.SelectStmt, error) {
 		}
 	}
 	return s, nil
+}
+
+// deleteStmt parses
+//
+//	DELETE FROM <table> [WHERE <expr>]
+//
+// The current token is DELETE. The condition is read with expr, the same way
+// selectStmt reads it, so AND, OR, NOT and parentheses work. Without WHERE the
+// Where field stays nil. It returns a syntax error (p.errorf or the error of
+// expect) for anything else: a missing FROM, a missing or non-identifier table
+// name, a WHERE with no condition, a condition that is not complete...
+// Anything left after the statement (DELETE FROM t x) is rejected later, by Parse.
+func (p *parser) deleteStmt() (*ast.DeleteStmt, error) {
+	if _, err := p.expect(lexer.Keyword, "DELETE"); err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(lexer.Keyword, "FROM"); err != nil {
+		return nil, err
+	}
+	idt, err := p.expect(lexer.Ident, "")
+	if err != nil {
+		return nil, err
+	}
+	dltStmt := &ast.DeleteStmt{}
+	dltStmt.Table = idt.Value
+	if p.accept(lexer.Keyword, "WHERE") {
+		where, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		dltStmt.Where = where
+	}
+	return dltStmt, nil
+
 }
 
 // createTableStmt parses

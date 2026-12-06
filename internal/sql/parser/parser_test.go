@@ -39,7 +39,7 @@ func TestParseSelectStar(t *testing.T) {
 }
 
 func TestParseErrors(t *testing.T) {
-	for _, in := range []string{"DROP TABLE t", "UPDATE t SET a = 1", "DELETE FROM t"} {
+	for _, in := range []string{"DROP TABLE t", "UPDATE t SET a = 1"} {
 		if _, err := Parse(in); !errors.Is(err, ErrNotImplemented) {
 			t.Errorf("Parse(%q): got %v, want ErrNotImplemented", in, err)
 		}

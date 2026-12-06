@@ -7,6 +7,7 @@ import (
 	"github.com/marwanettahery/MoneDB/internal/catalog"
 	"github.com/marwanettahery/MoneDB/internal/row"
 	"github.com/marwanettahery/MoneDB/internal/sql/ast"
+	"github.com/marwanettahery/MoneDB/internal/storage/heap"
 	"github.com/marwanettahery/MoneDB/internal/types"
 )
 
@@ -30,8 +31,6 @@ var (
 	ErrTypeMismatch = errors.New("executor: value does not match the column type")
 )
 
-// errTODO is returned by the functions that are not implemented yet.
-
 // Result is what a statement returns.
 type Result struct {
 	// Columns are the names of the returned columns (SELECT only).
@@ -39,7 +38,7 @@ type Result struct {
 	// Rows are the returned rows, in storage order (SELECT only). Each row has
 	// one value per entry of Columns. It is empty, not an error, for an empty table.
 	Rows [][]types.Value
-	// Affected is the number of rows inserted (INSERT only).
+	// Affected is the number of rows inserted (INSERT) or deleted (DELETE).
 	Affected int
 }
 
@@ -55,7 +54,7 @@ func New(cat *catalog.Catalog) *Executor {
 }
 
 // Execute runs one statement and returns its result. It dispatches on the
-// statement type to execCreateTable, execInsert and execSelect, and returns
+// statement type to execCreateTable, execInsert, execSelect and execDelete, and returns
 // ErrUnsupported for a nil statement or any other type.
 func (e *Executor) Execute(stmt ast.Statement) (*Result, error) {
 	switch s := stmt.(type) {
@@ -65,6 +64,8 @@ func (e *Executor) Execute(stmt ast.Statement) (*Result, error) {
 		return e.execInsert(s)
 	case *ast.SelectStmt:
 		return e.execSelect(s)
+	case *ast.DeleteStmt:
+		return e.execDelete(s)
 	default:
 		return nil, ErrUnsupported
 	}
@@ -183,6 +184,73 @@ func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 		result.Rows = append(result.Rows, tempBuff)
 	}
 	return result, nil
+
+}
+
+// execDelete runs DELETE FROM table [WHERE condition].
+//
+// It looks the table up (catalog.ErrTableNotFound), finds the rows to delete
+// with matchingRIDs, and only then deletes them one by one (heap.Delete).
+// Finding first and deleting after matters twice: the scan must be over (and
+// its page released) before the heap is modified, and a condition that fails
+// on any row (unknown column, type mismatch...) deletes nothing at all.
+// Without a WHERE every row is deleted. Affected is the number of rows deleted;
+// a condition that matches nothing is not an error (Affected 0). A row whose
+// condition is NULL is not deleted, as in a SELECT.
+func (e *Executor) execDelete(s *ast.DeleteStmt) (*Result, error) {
+	res := &Result{}
+	table, err := e.cat.GetTable(s.Table)
+	if err != nil {
+		return nil, err
+	}
+	rids, err := matchingRIDs(table, s.Where)
+	if err != nil {
+		return nil, err
+	}
+	for _, rid := range rids {
+		if err := table.Heap().Delete(rid); err != nil {
+			return nil, err
+		}
+		res.Affected++
+	}
+
+	return res, nil
+
+}
+
+// matchingRIDs scans the heap of table and returns the RID of every row that
+// satisfies where, in storage order; a nil where matches every row. Each tuple
+// is decoded (row.Decode) and given to matches, which sees the whole row. It
+// returns an empty slice, not an error, when no row matches. It must close the
+// iterator and check its error, and it deletes nothing: it only reads.
+func matchingRIDs(table *catalog.Table, where ast.Expr) ([]heap.RID, error) {
+	h := table.Heap()
+	it := h.Scan()
+	defer it.Close()
+	schema := schemaTypes(table)
+	rids := make([]heap.RID, 0)
+	for it.Next() {
+		rid, EncodedTuple := it.Tuple()
+		values, err := row.Decode(schema, EncodedTuple)
+		if err != nil {
+			return nil, err
+		}
+		if where != nil {
+			ok, err := matches(table, where, values)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+
+		}
+		rids = append(rids, rid)
+	}
+	if err := it.Err(); err != nil {
+		return nil, err
+	}
+	return rids, nil
 
 }
 
