@@ -72,6 +72,10 @@ func (p *parser) statement() (ast.Statement, error) {
 	switch {
 	case p.at(lexer.Keyword, "SELECT"):
 		return p.selectStmt()
+	case p.at(lexer.Keyword, "INSERT"):
+		return p.insertStmt()
+	case p.at(lexer.Keyword, "CREATE"):
+		return p.createTableStmt()
 	case p.at(lexer.EOF, ""):
 		return nil, p.errorf("empty query")
 	default:
@@ -115,6 +119,201 @@ func (p *parser) selectStmt() (*ast.SelectStmt, error) {
 	return s, nil
 }
 
+// createTableStmt parses
+//
+//	CREATE TABLE <name> ( <columnDef> {, <columnDef>} )
+//
+// The current token is CREATE. It returns a syntax error (p.errorf or the
+// error of expect) for anything else: a missing TABLE, a missing name, a
+// missing or empty parenthesis, a trailing comma...
+func (p *parser) createTableStmt() (*ast.CreateTableStmt, error) {
+	res := &ast.CreateTableStmt{}
+	res.Columns = make([]ast.ColumnDef, 0)
+	_, err := p.expect(lexer.Keyword, "CREATE")
+	if err != nil {
+		return nil, err
+	}
+	_, err = p.expect(lexer.Keyword, "TABLE")
+	if err != nil {
+		return nil, err
+	}
+	t, err := p.expect(lexer.Ident, "")
+	if err != nil {
+		return nil, err
+	}
+	res.Name = t.Value
+	_, err = p.expect(lexer.LParen, "")
+	if err != nil {
+		return nil, err
+	}
+	for {
+		colDef, err := p.columnDef()
+		if err != nil {
+			return nil, err
+		}
+		res.Columns = append(res.Columns, colDef)
+		if !p.accept(lexer.Comma, "") {
+			break
+		}
+
+	}
+	_, err = p.expect(lexer.RParen, "")
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+
+}
+
+// columnDef parses one column of a CREATE TABLE:
+//
+//	<name> <type> [ ( <number> ) ] { NOT NULL | PRIMARY KEY }
+//
+// <type> is one of the type keywords of the lexer (INT, INTEGER, BIGINT, TEXT,
+// VARCHAR, BOOLEAN, BOOL); ColumnDef.Type is its upper-cased value. A length
+// after the type, as in VARCHAR(255), is accepted and ignored. NOT NULL and
+// PRIMARY KEY may come in any order and set NotNull and PrimaryKey as written
+// (PRIMARY KEY does not imply NotNull here).
+func (p *parser) columnDef() (ast.ColumnDef, error) {
+	colDef := ast.ColumnDef{}
+	t, err := p.expect(lexer.Ident, "")
+	if err != nil {
+		return colDef, err
+	}
+	colDef.Name = t.Value
+	typ := p.cur()
+	if typ.Kind != lexer.Keyword || !colTypes[typ.Value] {
+		return ast.ColumnDef{}, p.errorf("expected a column type, got %q", typ.Value)
+	}
+	p.pos++
+	if p.accept(lexer.LParen, "") {
+		_, err = p.expect(lexer.Number, "")
+		if err != nil {
+			return ast.ColumnDef{}, err
+		}
+		_, err = p.expect(lexer.RParen, "")
+		if err != nil {
+			return ast.ColumnDef{}, err
+		}
+	}
+	colDef.Type = typ.Value
+	// constraints, in any order: NOT NULL, PRIMARY KEY
+	for {
+		switch {
+		case p.accept(lexer.Keyword, "NOT"):
+			if _, err := p.expect(lexer.Keyword, "NULL"); err != nil {
+				return ast.ColumnDef{}, err
+			}
+			colDef.NotNull = true
+		case p.accept(lexer.Keyword, "PRIMARY"):
+			if _, err := p.expect(lexer.Keyword, "KEY"); err != nil {
+				return ast.ColumnDef{}, err
+			}
+			colDef.PrimaryKey = true
+		default:
+			return colDef, nil
+		}
+	}
+}
+
+// insertStmt parses
+//
+//	INSERT INTO <table> [ ( <ident> {, <ident>} ) ] VALUES <tuple> {, <tuple>}
+//
+// The current token is INSERT. InsertStmt.Columns is nil (not empty) when
+// there is no column list. Each tuple is parsed by valueTuple.
+func (p *parser) insertStmt() (*ast.InsertStmt, error) {
+	_, err := p.expect(lexer.Keyword, "INSERT")
+	if err != nil {
+		return nil, err
+	}
+	_, err = p.expect(lexer.Keyword, "INTO")
+	if err != nil {
+		return nil, err
+	}
+	insertStmt := &ast.InsertStmt{}
+	t, err := p.expect(lexer.Ident, "")
+	if err != nil {
+		return nil, err
+	}
+	insertStmt.Table = t.Value
+	if p.at(lexer.LParen, "") {
+		listIdent, err := p.identList()
+		if err != nil {
+			return nil, err
+		}
+		insertStmt.Columns = listIdent
+	}
+	_, err = p.expect(lexer.Keyword, "VALUES")
+	if err != nil {
+		return nil, err
+	}
+	insertStmt.Rows = make([][]ast.Expr, 0)
+	for {
+		vTuples, err := p.valueTuple()
+		if err != nil {
+			return nil, err
+		}
+		insertStmt.Rows = append(insertStmt.Rows, vTuples)
+		if !p.accept(lexer.Comma, "") {
+			break
+		}
+	}
+
+	return insertStmt, nil
+}
+
+// identList parses ( <ident> {, <ident>} ) and returns the names. An empty
+// list "()" and a trailing comma are syntax errors.
+func (p *parser) identList() (res []string, err error) {
+	_, err = p.expect(lexer.LParen, "")
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t, err := p.expect(lexer.Ident, "")
+		if err != nil {
+			return nil, err
+		}
+		res = append(res, t.Value)
+		if !p.accept(lexer.Comma, "") {
+			break // no comma: the list of names is over
+		}
+	}
+	if _, err := p.expect(lexer.RParen, ""); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// valueTuple parses ( <expr> {, <expr>} ), one row of VALUES, with p.primary
+// for each expression. An empty tuple "()" and a trailing comma are syntax
+// errors.
+func (p *parser) valueTuple() ([]ast.Expr, error) {
+
+	_, err := p.expect(lexer.LParen, "")
+	if err != nil {
+		return nil, err
+	}
+	res := make([]ast.Expr, 0)
+	for {
+		currentExpr, err := p.primary()
+		if err != nil {
+			return nil, err
+		}
+		res = append(res, currentExpr)
+		if !p.accept(lexer.Comma, "") {
+			break
+		}
+	}
+	_, err = p.expect(lexer.RParen, "")
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+
+}
+
 var comparisonOps = map[lexer.Kind]bool{
 	lexer.Eq: true, lexer.NotEq: true, lexer.Lt: true, lexer.Lte: true, lexer.Gt: true, lexer.Gte: true,
 }
@@ -136,12 +335,30 @@ func (p *parser) comparison() (ast.Expr, error) {
 	return left, nil
 }
 
+// primary parses a column reference or a literal. A '-' just before a number
+// is a negative literal (-5 is int64(-5), -2.5 is float64(-2.5)); a '-' before
+// anything else is a syntax error.
 func (p *parser) primary() (ast.Expr, error) {
 	t := p.cur()
 	switch {
 	case t.Kind == lexer.Ident:
 		p.pos++
 		return &ast.ColumnRef{Name: t.Value}, nil
+	case t.Kind == lexer.Minus:
+		p.accept(lexer.Minus, "") // forcement c un true c juste qu'on veut avancer
+		t, err := p.expect(lexer.Number, "")
+		if err != nil {
+			return nil, err
+		}
+
+		if i, err := strconv.ParseInt(t.Value, 10, 64); err == nil {
+			return &ast.Literal{Value: -i}, nil
+		}
+		f, err := strconv.ParseFloat(t.Value, 64)
+		if err != nil {
+			return nil, err
+		}
+		return &ast.Literal{Value: -f}, nil
 	case t.Kind == lexer.String:
 		p.pos++
 		return &ast.Literal{Value: t.Value}, nil
@@ -163,4 +380,10 @@ func (p *parser) primary() (ast.Expr, error) {
 		return &ast.Literal{Value: nil}, nil
 	}
 	return nil, p.errorf("unexpected %q", t.Value)
+}
+
+// colTypes is the set of type keywords accepted in CREATE TABLE.
+var colTypes = map[string]bool{
+	"INT": true, "INTEGER": true, "BIGINT": true,
+	"TEXT": true, "VARCHAR": true, "BOOLEAN": true, "BOOL": true,
 }

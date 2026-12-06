@@ -9,6 +9,7 @@ import (
 
 	"github.com/marwanettahery/MoneDB/internal/catalog"
 	"github.com/marwanettahery/MoneDB/internal/sql/ast"
+	"github.com/marwanettahery/MoneDB/internal/sql/parser"
 	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
 	"github.com/marwanettahery/MoneDB/internal/storage/disk"
 	"github.com/marwanettahery/MoneDB/internal/types"
@@ -552,5 +553,44 @@ func TestResultIsIndependentOfStorage(t *testing.T) {
 	second := mustExec(t, e, selectFrom("users"))
 	if len(second.Rows) != 1 || second.Rows[0][1] != types.NewText("alice") {
 		t.Errorf("second SELECT = %v; want the original row", second.Rows)
+	}
+}
+
+// run parses a SQL string and executes it: the whole chain from text to rows.
+func run(t *testing.T, e *Executor, sql string) *Result {
+	t.Helper()
+	stmt, err := parser.Parse(sql)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", sql, err)
+	}
+	return mustExec(t, e, stmt)
+}
+
+func TestSQLEndToEnd(t *testing.T) {
+	e := newExec(t)
+	run(t, e, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, active BOOL)")
+	res := run(t, e, "INSERT INTO users VALUES (1, 'alice', true), (2, 'bob', false)")
+	if res.Affected != 2 {
+		t.Errorf("Affected = %d, want 2", res.Affected)
+	}
+	run(t, e, "INSERT INTO users (name, id) VALUES ('carol', -3)")
+
+	res = run(t, e, "SELECT name, id FROM users")
+	if !reflect.DeepEqual(res.Columns, []string{"name", "id"}) {
+		t.Errorf("Columns = %v", res.Columns)
+	}
+	want := [][]types.Value{
+		vals(types.NewText("alice"), types.NewInt(1)),
+		vals(types.NewText("bob"), types.NewInt(2)),
+		vals(types.NewText("carol"), types.NewInt(-3)),
+	}
+	if !reflect.DeepEqual(res.Rows, want) {
+		t.Errorf("Rows = %v, want %v", res.Rows, want)
+	}
+
+	// the column that was not listed is NULL
+	res = run(t, e, "SELECT active FROM users")
+	if got := res.Rows[2][0]; !got.IsNull() {
+		t.Errorf("active of carol = %v, want NULL", got)
 	}
 }
