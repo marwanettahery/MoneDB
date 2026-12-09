@@ -7,11 +7,24 @@ type Statement interface{ stmt() }
 // Expr is any SQL expression.
 type Expr interface{ expr() }
 
-// SelectStmt is: SELECT <Columns> FROM <Table> [WHERE <Where>].
+// SelectStmt is:
+//
+//	SELECT <Columns> FROM <Table> [WHERE <Where>]
+//	       [ORDER BY <OrderBy>] [LIMIT <Limit> [OFFSET <Offset>]]
 type SelectStmt struct {
 	Columns []Expr // a single *Star for SELECT *
 	Table   string
-	Where   Expr // nil if absent
+	Where   Expr        // nil if absent
+	OrderBy []OrderItem // nil if there is no ORDER BY, else at least one item
+	Limit   *int64      // nil if there is no LIMIT (LIMIT 0 is a pointer to 0)
+	Offset  *int64      // nil if there is no OFFSET
+}
+
+// OrderItem is one <Column> [ASC | DESC] of an ORDER BY. Desc is false for ASC,
+// which is also what a missing direction means.
+type OrderItem struct {
+	Column string
+	Desc   bool
 }
 
 // CreateTableStmt is: CREATE TABLE <Name> (<Columns>).

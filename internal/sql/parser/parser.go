@@ -13,9 +13,6 @@ import (
 // ErrNotImplemented is returned for statements the parser does not support yet.
 var ErrNotImplemented = errors.New("statement not implemented yet")
 
-// errTODO is returned by the functions that are not implemented yet.
-var errTODO = errors.New("parser: not implemented")
-
 // Parse parses a single SQL statement (a trailing ';' is allowed).
 func Parse(sql string) (ast.Statement, error) {
 	toks, err := lexer.Tokenize(sql)
@@ -123,7 +120,103 @@ func (p *parser) selectStmt() (*ast.SelectStmt, error) {
 			return nil, err
 		}
 	}
+	if p.accept(lexer.Keyword, "ORDER") {
+		if s.OrderBy, err = p.orderBy(); err != nil {
+			return nil, err
+		}
+	}
+	if p.accept(lexer.Keyword, "LIMIT") {
+		if s.Limit, s.Offset, err = p.limitClause(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+// orderBy parses what follows the ORDER keyword of a SELECT:
+//
+//	BY <orderItem> {, <orderItem>}
+//
+// The current token is the BY (ORDER was just accepted by selectStmt). At least
+// one item is required: a missing BY, an empty list, a leading or trailing
+// comma are syntax errors. The items are returned in the order of the statement.
+func (p *parser) orderBy() ([]ast.OrderItem, error) {
+	if _, err := p.expect(lexer.Keyword, "BY"); err != nil {
+		return nil, err
+	}
+	orderItems := make([]ast.OrderItem, 0)
+	for {
+		item, err := p.orderItem()
+		if err != nil {
+			return nil, err
+		}
+		orderItems = append(orderItems, item)
+		if !p.accept(lexer.Comma, "") {
+			break
+		}
+	}
+	return orderItems, nil
+}
+
+// orderItem parses one item of an ORDER BY:
+//
+//	<column> [ASC | DESC]
+//
+// The column is an identifier (a number is a syntax error: ORDER BY 1 is not
+// supported). ASC and DESC are keywords; without any of them the order is
+// ascending. Only one direction is allowed (ORDER BY a DESC ASC leaves ASC
+// unread, and Parse rejects it).
+func (p *parser) orderItem() (ast.OrderItem, error) {
+	orderItem := ast.OrderItem{}
+	t, err := p.expect(lexer.Ident, "")
+	if err != nil {
+		return ast.OrderItem{}, err
+	}
+	orderItem.Column = t.Value
+	if p.accept(lexer.Keyword, "DESC") {
+		orderItem.Desc = true
+	} else {
+		p.accept(lexer.Keyword, "ASC")
+	}
+	return orderItem, nil
+}
+
+// limitClause parses what follows the LIMIT keyword of a SELECT:
+//
+//	<count> [OFFSET <count>]
+//
+// The current token is the first count (LIMIT was just accepted by selectStmt).
+// It returns the limit, and the offset or nil when there is no OFFSET. OFFSET is
+// only allowed after a LIMIT. Both counts are read with count.
+func (p *parser) limitClause() (limit, offset *int64, err error) {
+	l, err := p.count()
+	if err != nil {
+		return nil, nil, err
+	}
+	limit = &l
+	if p.accept(lexer.Keyword, "OFFSET") {
+		off, err := p.count()
+		if err != nil {
+			return nil, nil, err
+		}
+		offset = &off
+	}
+	return limit, offset, nil
+}
+
+// count parses a non-negative integer: a number token made of digits only. It
+// returns a syntax error for anything else: a word, a negative number (the '-'
+// is not a number token), a decimal (1.5), a number too large for an int64.
+func (p *parser) count() (int64, error) {
+	t, err := p.expect(lexer.Number, "")
+	if err != nil {
+		return -1, err
+	}
+	n, err := strconv.ParseInt(t.Value, 10, 64)
+	if err != nil {
+		return -1, p.errorf("invalid count %q", t.Value)
+	}
+	return n, nil
 }
 
 // deleteStmt parses

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"errors"
+	"sort"
 	"strings"
 
 	"github.com/marwanettahery/MoneDB/internal/catalog"
@@ -140,6 +141,18 @@ func (e *Executor) execInsert(s *ast.InsertStmt) (*Result, error) {
 // values) is true; the condition sees the whole row, not only the selected
 // columns (SELECT name FROM users WHERE id = 2 is fine). An error of matches
 // stops the statement.
+//
+// With ORDER BY, LIMIT and OFFSET, the rows that passed the WHERE are, in this
+// order:
+//
+//  1. sorted by sortRows, with the keys of resolveOrderBy. The keys are resolved
+//     before the table is read, like the select list: an unknown column fails
+//     right away. Like the WHERE, the ORDER BY sees the whole row, so it can
+//     sort on a column that is not selected;
+//  2. cut by limitRows (s.Offset rows skipped, then at most s.Limit kept);
+//  3. only then projected on the select list.
+//
+// Without ORDER BY the rows stay in storage order, whatever the LIMIT.
 func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 	result := &Result{}
 	result.Rows = make([][]types.Value, 0)
@@ -153,6 +166,10 @@ func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 		return nil, err
 	}
 	result.Columns = names
+	keys, err := resolveOrderBy(table, s.OrderBy)
+	if err != nil {
+		return nil, err
+	}
 
 	h := table.Heap()
 	it := h.Scan()
@@ -179,6 +196,8 @@ func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 	if err := it.Err(); err != nil {
 		return nil, err
 	}
+	sortRows(buffer, keys)
+	buffer = limitRows(buffer, s.Limit, s.Offset)
 	for j := 0; j < len(buffer); j++ {
 		tempBuff := make([]types.Value, 0, len(indexes))
 		for _, i := range indexes {
@@ -187,7 +206,6 @@ func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 		result.Rows = append(result.Rows, tempBuff)
 	}
 	return result, nil
-
 }
 
 // execDelete runs DELETE FROM table [WHERE condition].
@@ -370,6 +388,128 @@ func applySets(row []types.Value, indexes []int, values []types.Value) []types.V
 		res[index] = values[j]
 	}
 	return res
+}
+
+// sortKey is one resolved item of an ORDER BY: the index of the column in the
+// table and the direction.
+type sortKey struct {
+	index int
+	desc  bool
+}
+
+// resolveOrderBy resolves the ORDER BY of a SELECT against table: one sortKey per
+// item, in the order of the statement. It returns ErrUnknownColumn for a column
+// the table does not have. The same column may appear twice, which is useless
+// but harmless. No items gives no keys and no error.
+func resolveOrderBy(table *catalog.Table, items []ast.OrderItem) ([]sortKey, error) {
+	srtKey := make([]sortKey, len(items))
+	for i, orderItem := range items {
+		srtKey[i].desc = orderItem.Desc
+		index, ok := table.ColumnIndex(orderItem.Column)
+		if !ok {
+			return nil, ErrUnknownColumn
+		}
+		srtKey[i].index = index
+	}
+	return srtKey, nil
+}
+
+// compareForSort orders two values of the same column, and returns a negative
+// number, 0 or a positive number when a is before, equal to or after b. It is a
+// total order, unlike compareValues, because a sort needs one:
+//
+//   - NULL is greater than every value, and equal to another NULL, as in
+//     PostgreSQL: NULL comes last in an ascending order and first in a
+//     descending one;
+//   - INT values are compared as numbers, TEXT values byte by byte;
+//   - for BOOLEAN, false is before true.
+//
+// Two non-NULL values of different types never happen inside one column; it is
+// not an error here, but the result is not specified.
+func compareForSort(a, b types.Value) int {
+	// so this function doesn't check that both are the same type
+	if b.IsNull() || a.IsNull() {
+		if b.IsNull() && a.IsNull() {
+			return 0
+		}
+		if b.IsNull() {
+			return -1
+		}
+		return 1
+	}
+	if b.Type() == types.Int { // assume both are the same type
+		if a.Int() == b.Int() {
+			return 0
+		}
+		if a.Int() > b.Int() {
+			return 1
+		}
+		return -1
+	}
+	if b.Type() == types.Text {
+		if a.Text() == b.Text() {
+			return 0
+		}
+		if a.Text() > b.Text() {
+			return 1
+		}
+		return -1
+	}
+	if b.Type() == types.Bool {
+		if a.Bool() == b.Bool() {
+			return 0
+		}
+		if a.Bool() {
+			return 1
+		}
+		return -1
+	}
+	return 0 // Normally we should't be here because it's not supported but the function signature doesn't supprot it
+}
+
+// sortRows sorts rows in place by keys: the first key decides, the next one only
+// breaks the ties of the previous one, and so on. A descending key reverses its
+// own comparison (compareForSort) only. The sort is stable: rows that are equal
+// for every key stay in their original order, in an ascending key as well as in a
+// descending one. With no keys the rows are left as they are. The rows are the
+// full rows of the table (one value per column, keys[i].index is a column index).
+func sortRows(rows [][]types.Value, keys []sortKey) {
+	if len(keys) == 0 {
+		return
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		for _, k := range keys {
+			c := compareForSort(rows[i][k.index], rows[j][k.index])
+			if k.desc {
+				c = -c
+			}
+			if c != 0 {
+				return c < 0
+			}
+		}
+		return false
+	})
+}
+
+// limitRows applies OFFSET and LIMIT to rows: it skips the first *offset rows,
+// then keeps at most *limit of the following ones. A nil offset skips nothing, a
+// nil limit keeps everything that is left. An offset past the end, or a limit of 0,
+// gives no rows (an empty slice or nil, not an error). It returns rows or a
+// sub-slice of it and never fails: the parser guarantees that the counts are
+// not negative.
+func limitRows(rows [][]types.Value, limit, offset *int64) [][]types.Value {
+	limitRows := make([][]types.Value, len(rows))
+	copy(limitRows, rows)
+	if offset != nil {
+		if *offset >= int64(len(limitRows)) {
+			return nil
+		}
+		limitRows = limitRows[*offset:]
+	}
+	if limit != nil && *limit < int64(len(limitRows)) {
+		limitRows = limitRows[:*limit]
+	}
+	return limitRows
 }
 
 // columnsFromDefs converts the columns of a CREATE TABLE into catalog columns.

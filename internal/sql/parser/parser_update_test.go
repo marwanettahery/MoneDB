@@ -149,7 +149,7 @@ func TestParseUpdateErrors(t *testing.T) {
 		_, err := Parse(sql)
 		if err == nil {
 			t.Errorf("Parse(%q): expected a syntax error", sql)
-		} else if errors.Is(err, ErrNotImplemented) || errors.Is(err, errTODO) {
+		} else if errors.Is(err, ErrNotImplemented) {
 			t.Errorf("Parse(%q) = %v: a syntax error was expected", sql, err)
 		}
 	}
