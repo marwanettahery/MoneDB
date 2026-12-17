@@ -28,6 +28,13 @@
 //	17      8     PrevLSN, the previous record of the same transaction (0 for the first)
 //	25      n     Data, opaque to this package
 //
+// # What the records hold
+//
+// This package does not interpret Data, except through the bodies defined in
+// body.go (Insert, Delete, Commit, Abort, CreateTable, DropTable): the types
+// of the records written by the engine, and the layout of their Data. A table is
+// designated there by its RelID, the stable number given by the catalog.
+//
 // # The end of the log
 //
 // A crash can leave a half-written record at the end of the log. The first

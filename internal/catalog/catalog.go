@@ -39,6 +39,13 @@ type Column struct {
 
 // Table describes one table: its schema and where its rows are stored.
 type Table struct {
+	// ID is the RelID of the table: a number that identifies it, stable for as
+	// long as the table exists (it is stored with the table description, and
+	// does not change when the database is reopened). It is never 0, and two
+	// tables never share it, including a table that was dropped earlier in the
+	// same session. The write-ahead log refers to a table by this number, never
+	// by its name.
+	ID uint32
 	// Name is the table name (case-sensitive).
 	Name string
 	// Columns are the table columns, in declaration order.
@@ -75,6 +82,7 @@ type Catalog struct {
 	system *heap.File          // le heap système (page 0) qui stocke les descriptions
 	tables map[string]*Table   // nom -> table (schéma + heap)
 	rids   map[string]heap.RID // nom -> RID de son tuple dans le heap système
+	nextID uint32              //  l'ID que recevra la prochaine table créée
 	mu     sync.Mutex          // plus tard, quand tu géreras la concurrence
 }
 
@@ -84,6 +92,7 @@ type Catalog struct {
 func Open(pool *buffer.Pool) (*Catalog, error) {
 	c := &Catalog{}
 	c.mu = sync.Mutex{}
+	c.nextID = 1
 	if pool.NumPages() == 0 { // bd vide
 		h, err := heap.New(pool)
 		if err != nil {
@@ -127,6 +136,9 @@ func Open(pool *buffer.Pool) (*Catalog, error) {
 			}
 			c.tables[table.Name] = table
 			c.rids[table.Name] = rid
+			if table.ID >= c.nextID {
+				c.nextID = table.ID + 1
+			}
 		}
 		if err := it.Err(); err != nil {
 			return nil, err
@@ -155,12 +167,15 @@ func (c *Catalog) CreateTable(name string, columns []Column) (*Table, error) {
 	}
 	firstPage := h.FirstPage()
 	table := &Table{Name: name, FirstPage: firstPage, heap: h, Columns: slices.Clone(columns)}
+	table.ID = c.nextID
+	c.nextID++
 	catalogRID, err := c.system.Insert(encodeTable(table))
 	if err != nil {
 		return nil, err
 	}
 	c.rids[table.Name] = catalogRID
 	c.tables[name] = table
+
 	return table, nil
 }
 
@@ -221,6 +236,7 @@ func encodeTable(t *Table) []byte {
 		b = append(b, uint8(col.Type))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(t.FirstPage))
+	b = binary.LittleEndian.AppendUint32(b, t.ID)
 	return b
 }
 
@@ -262,10 +278,11 @@ func decodeTable(b []byte) (*Table, error) {
 		b = b[1:]
 		t.Columns = append(t.Columns, Column{Name: colName, Type: types.Type(colType)})
 	}
-	if len(b) < 4 {
+	if len(b) < 8 {
 		return nil, ErrCorrupt
 	}
 	t.FirstPage = page.ID(binary.LittleEndian.Uint32(b))
+	t.ID = binary.LittleEndian.Uint32(b[4:])
 	return t, nil
 }
 func validateSchema(name string, columns []Column) error {

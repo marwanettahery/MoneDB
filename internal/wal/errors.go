@@ -22,4 +22,10 @@ var (
 	ErrInvalidOptions = errors.New("wal: invalid options")
 	// ErrClosed is returned by the methods of a Log that was closed.
 	ErrClosed = errors.New("wal: log is closed")
+	// ErrBadBody is returned by DecodeBody when the Data of a record is not
+	// the encoding of a body of its type (too short, trailing bytes, ...).
+	ErrBadBody = errors.New("wal: malformed record body")
+	// ErrUnknownType is returned by DecodeBody for a record whose type is not
+	// one of the types defined in this package.
+	ErrUnknownType = errors.New("wal: unknown record type")
 )

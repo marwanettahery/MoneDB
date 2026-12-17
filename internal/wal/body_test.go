@@ -1,0 +1,325 @@
+package wal
+
+import (
+	"bytes"
+	"errors"
+	"math/rand"
+	"testing"
+)
+
+// sameBody compares two bodies by value (a nil tuple and an empty one are equal).
+func sameBody(a, b Body) bool {
+	switch x := a.(type) {
+	case Insert:
+		y, ok := b.(Insert)
+		return ok && x.RelID == y.RelID && x.Page == y.Page && x.Slot == y.Slot && bytes.Equal(x.Tuple, y.Tuple)
+	case Delete:
+		y, ok := b.(Delete)
+		return ok && x.RelID == y.RelID && x.Page == y.Page && x.Slot == y.Slot && bytes.Equal(x.Tuple, y.Tuple)
+	case Commit:
+		_, ok := b.(Commit)
+		return ok
+	case Abort:
+		_, ok := b.(Abort)
+		return ok
+	case CreateTable:
+		y, ok := b.(CreateTable)
+		if !ok || x.RelID != y.RelID || x.FirstPage != y.FirstPage || x.Name != y.Name || len(x.Columns) != len(y.Columns) {
+			return false
+		}
+		for i := range x.Columns {
+			if x.Columns[i] != y.Columns[i] {
+				return false
+			}
+		}
+		return true
+	case DropTable:
+		y, ok := b.(DropTable)
+		return ok && x == y
+	}
+	return false
+}
+
+// sampleBodies is one body of every type, plus the edge cases of each.
+func sampleBodies() map[string]Body {
+	return map[string]Body{
+		"insert":              Insert{RelID: 1, Page: 2, Slot: 3, Tuple: []byte("alice")},
+		"insert empty tuple":  Insert{RelID: 1, Page: 2, Slot: 3, Tuple: []byte{}},
+		"insert max numbers":  Insert{RelID: 1<<32 - 1, Page: 1<<32 - 1, Slot: 1<<16 - 1, Tuple: []byte{0, 255, 0}},
+		"insert big tuple":    Insert{RelID: 7, Page: 9, Slot: 1, Tuple: bytes.Repeat([]byte("x"), MaxDataSize-tupleBodyHeaderSize)},
+		"delete":              Delete{RelID: 1, Page: 2, Slot: 3, Tuple: []byte("old row")},
+		"delete empty tuple":  Delete{RelID: 4, Page: 5, Slot: 6, Tuple: []byte{}},
+		"commit":              Commit{},
+		"abort":               Abort{},
+		"drop table":          DropTable{RelID: 42},
+		"drop table max":      DropTable{RelID: 1<<32 - 1},
+		"create table":        CreateTable{RelID: 3, FirstPage: 11, Name: "users", Columns: []Column{{"id", 1}, {"name", 2}, {"active", 3}}},
+		"create table utf8":   CreateTable{RelID: 4, FirstPage: 12, Name: "clients_été", Columns: []Column{{"prénom", 2}}},
+		"create table no col": CreateTable{RelID: 5, FirstPage: 13, Name: "t"},
+		"create table empty":  CreateTable{},
+		"create table many":   manyColumns(500),
+	}
+}
+
+func manyColumns(n int) CreateTable {
+	t := CreateTable{RelID: 9, FirstPage: 99, Name: "wide"}
+	for i := range n {
+		t.Columns = append(t.Columns, Column{Name: string(rune('a'+i%26)) + string(rune('a'+i/26%26)), Type: uint8(i)})
+	}
+	return t
+}
+
+// TestBodyTypes : the numbers of the types are part of the format of the log.
+func TestBodyTypes(t *testing.T) {
+	tests := []struct {
+		body Body
+		want Type
+	}{
+		{Insert{}, 1},
+		{Delete{}, 2},
+		{Commit{}, 3},
+		{Abort{}, 4},
+		{CreateTable{}, 5},
+		{DropTable{}, 6},
+	}
+	for _, tc := range tests {
+		if got := tc.body.Type(); got != tc.want {
+			t.Errorf("%T.Type() = %d, want %d", tc.body, got, tc.want)
+		}
+	}
+}
+
+// TestEncodeTupleLayout : the exact bytes of an Insert and of a Delete.
+func TestEncodeTupleLayout(t *testing.T) {
+	want := []byte{
+		0x04, 0x03, 0x02, 0x01, // RelID 0x01020304
+		0x0D, 0x0C, 0x0B, 0x0A, // Page 0x0A0B0C0D
+		0x06, 0x05, // Slot 0x0506
+		'a', 'b', 'c', // Tuple
+	}
+	if got := (Insert{RelID: 0x01020304, Page: 0x0A0B0C0D, Slot: 0x0506, Tuple: []byte("abc")}).Encode(); !bytes.Equal(got, want) {
+		t.Errorf("Insert.Encode() = % x, want % x", got, want)
+	}
+	if got := (Delete{RelID: 0x01020304, Page: 0x0A0B0C0D, Slot: 0x0506, Tuple: []byte("abc")}).Encode(); !bytes.Equal(got, want) {
+		t.Errorf("Delete.Encode() = % x, want % x", got, want)
+	}
+}
+
+// TestEncodeCreateTableLayout : the exact bytes of a CreateTable.
+func TestEncodeCreateTableLayout(t *testing.T) {
+	got := CreateTable{RelID: 1, FirstPage: 2, Name: "ab", Columns: []Column{{"x", 3}, {"yz", 4}}}.Encode()
+	want := []byte{
+		1, 0, 0, 0, // RelID
+		2, 0, 0, 0, // FirstPage
+		2, 0, 'a', 'b', // Name
+		2, 0, // two columns
+		1, 0, 'x', 3, // x, type 3
+		2, 0, 'y', 'z', 4, // yz, type 4
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("CreateTable.Encode() = % x, want % x", got, want)
+	}
+}
+
+// TestEncodeOtherLayouts : DropTable is its RelID, Commit and Abort are empty.
+func TestEncodeOtherLayouts(t *testing.T) {
+	if got, want := (DropTable{RelID: 0x01020304}).Encode(), []byte{4, 3, 2, 1}; !bytes.Equal(got, want) {
+		t.Errorf("DropTable.Encode() = % x, want % x", got, want)
+	}
+	if got := (Commit{}).Encode(); len(got) != 0 {
+		t.Errorf("Commit.Encode() = % x, want nothing", got)
+	}
+	if got := (Abort{}).Encode(); len(got) != 0 {
+		t.Errorf("Abort.Encode() = % x, want nothing", got)
+	}
+}
+
+// TestEncodeDoesNotAlias : the encoded bytes are a copy.
+func TestEncodeDoesNotAlias(t *testing.T) {
+	tuple := []byte("hello")
+	data := Insert{RelID: 1, Page: 2, Slot: 3, Tuple: tuple}.Encode()
+	if len(data) != tupleBodyHeaderSize+len(tuple) {
+		t.Fatalf("Insert.Encode() = % x, want %d bytes", data, tupleBodyHeaderSize+len(tuple))
+	}
+	tuple[0] = 'J'
+	if data[tupleBodyHeaderSize] != 'h' {
+		t.Error("Insert.Encode shares memory with its tuple")
+	}
+}
+
+// TestNewRecord : the record carries the type and the data of the body.
+func TestNewRecord(t *testing.T) {
+	for name, body := range sampleBodies() {
+		rec := NewRecord(77, 1234, body)
+		if rec.Type != body.Type() {
+			t.Errorf("%s: Type = %d, want %d", name, rec.Type, body.Type())
+		}
+		if rec.TxID != 77 || rec.PrevLSN != 1234 {
+			t.Errorf("%s: TxID, PrevLSN = %d, %d, want 77, 1234", name, rec.TxID, rec.PrevLSN)
+		}
+		if rec.LSN != InvalidLSN {
+			t.Errorf("%s: LSN = %d, want it left to Append (0)", name, rec.LSN)
+		}
+		if !bytes.Equal(rec.Data, body.Encode()) {
+			t.Errorf("%s: Data = % x, want the encoding of the body % x", name, rec.Data, body.Encode())
+		}
+	}
+}
+
+// TestBodyRoundTrip : DecodeBody(NewRecord(body)) gives the body back.
+func TestBodyRoundTrip(t *testing.T) {
+	for name, body := range sampleBodies() {
+		got, err := DecodeBody(NewRecord(1, InvalidLSN, body))
+		if err != nil {
+			t.Errorf("%s: DecodeBody: %v", name, err)
+			continue
+		}
+		if !sameBody(got, body) {
+			t.Errorf("%s: DecodeBody = %+v, want %+v", name, got, body)
+		}
+	}
+}
+
+// TestDecodeBodyDoesNotAlias : the decoded body is a copy of the data.
+func TestDecodeBodyDoesNotAlias(t *testing.T) {
+	rec := NewRecord(1, InvalidLSN, Insert{RelID: 1, Page: 2, Slot: 3, Tuple: []byte("hello")})
+	got, err := DecodeBody(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, ok := got.(Insert)
+	if !ok || len(rec.Data) != tupleBodyHeaderSize+len("hello") {
+		t.Fatalf("DecodeBody = %+v, data % x: want an Insert and its 15 bytes", got, rec.Data)
+	}
+	rec.Data[tupleBodyHeaderSize] = 'J'
+	if string(ins.Tuple) != "hello" {
+		t.Errorf("Tuple = %q: it shares memory with the data of the record", ins.Tuple)
+	}
+	ins.Tuple[1] = 'A'
+	if string(rec.Data[tupleBodyHeaderSize:]) != "Jello" {
+		t.Errorf("the data of the record = %q: changing the tuple changed it", rec.Data[tupleBodyHeaderSize:])
+	}
+}
+
+// TestDecodeBodyMalformed : data that is not the encoding of the type is
+// ErrBadBody, never a panic.
+func TestDecodeBodyMalformed(t *testing.T) {
+	create := CreateTable{RelID: 1, FirstPage: 2, Name: "users", Columns: []Column{{"id", 1}, {"name", 2}}}.Encode()
+	type tc struct {
+		typ  Type
+		data []byte
+	}
+	cases := map[string]tc{
+		"insert, 9 bytes":           {TypeInsert, make([]byte, 9)},
+		"insert, empty":             {TypeInsert, nil},
+		"delete, 9 bytes":           {TypeDelete, make([]byte, 9)},
+		"delete, empty":             {TypeDelete, nil},
+		"commit with data":          {TypeCommit, []byte{0}},
+		"abort with data":           {TypeAbort, []byte{0}},
+		"drop table, 3 bytes":       {TypeDropTable, make([]byte, 3)},
+		"drop table, 5 bytes":       {TypeDropTable, make([]byte, 5)},
+		"drop table, empty":         {TypeDropTable, nil},
+		"create table, a byte left": {TypeCreateTable, append(append([]byte{}, create...), 0)},
+		"create table, 65535 columns announced": {TypeCreateTable, []byte{
+			1, 0, 0, 0, 2, 0, 0, 0, 0, 0, // RelID, FirstPage, empty name
+			0xFF, 0xFF, // 65535 columns, and nothing after
+		}},
+		"create table, name longer than the data": {TypeCreateTable, []byte{1, 0, 0, 0, 2, 0, 0, 0, 0xFF, 0xFF, 'a'}},
+	}
+	for cut := 0; cut < len(create); cut++ {
+		cases["create table, cut at "+string(rune('0'+cut/10))+string(rune('0'+cut%10))] = tc{TypeCreateTable, create[:cut]}
+	}
+	for name, c := range cases {
+		_, err := DecodeBody(Record{Type: c.typ, Data: c.data})
+		if !errors.Is(err, ErrBadBody) {
+			t.Errorf("%s: err = %v, want ErrBadBody", name, err)
+		}
+	}
+}
+
+// TestDecodeBodyUnknownType : a type that is not one of ours.
+func TestDecodeBodyUnknownType(t *testing.T) {
+	for _, typ := range []Type{0, 7, 100, 255} {
+		if _, err := DecodeBody(Record{Type: typ, Data: []byte{1, 2, 3, 4}}); !errors.Is(err, ErrUnknownType) {
+			t.Errorf("type %d: err = %v, want ErrUnknownType", typ, err)
+		}
+	}
+}
+
+// TestDecodeBodyAnyBytes : on random data, DecodeBody never panics, and when it
+// accepts the data, encoding the body gives exactly the same bytes (there is
+// one way to write a body).
+func TestDecodeBodyAnyBytes(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	accepted := 0
+	for i := 0; i < 20000; i++ {
+		data := make([]byte, rng.Intn(40))
+		for j := range data {
+			// Small values make the lengths plausible, so that some data is accepted.
+			if rng.Intn(3) == 0 {
+				data[j] = byte(rng.Intn(256))
+			} else {
+				data[j] = byte(rng.Intn(4))
+			}
+		}
+		typ := Type(1 + rng.Intn(6))
+		body, err := DecodeBody(Record{Type: typ, Data: data})
+		if err != nil {
+			if !errors.Is(err, ErrBadBody) {
+				t.Fatalf("type %d, data % x: err = %v, want nil or ErrBadBody", typ, data, err)
+			}
+			continue
+		}
+		accepted++
+		if body.Type() != typ {
+			t.Fatalf("type %d, data % x: the body is a %T", typ, data, body)
+		}
+		if got := body.Encode(); !bytes.Equal(got, data) {
+			t.Fatalf("type %d: decoded then encoded gives % x, want the data % x", typ, got, data)
+		}
+	}
+	if accepted < 1000 {
+		t.Errorf("only %d of 20000 random bodies were accepted: the test does not exercise the decoders", accepted)
+	}
+}
+
+// TestBodiesThroughTheLog : the bodies survive Append, Flush and the Reader.
+func TestBodiesThroughTheLog(t *testing.T) {
+	l := mustOpen(t, t.TempDir(), 256)
+	bodies := []Body{
+		CreateTable{RelID: 1, FirstPage: 5, Name: "users", Columns: []Column{{"id", 1}, {"name", 2}}},
+		Insert{RelID: 1, Page: 5, Slot: 0, Tuple: []byte("alice")},
+		Insert{RelID: 1, Page: 5, Slot: 1, Tuple: bytes.Repeat([]byte("b"), 600)}, // spans segments
+		Delete{RelID: 1, Page: 5, Slot: 0, Tuple: []byte("alice")},
+		Commit{},
+		DropTable{RelID: 1},
+		Abort{},
+	}
+	var prev LSN
+	for i, b := range bodies {
+		lsn, err := l.Append(NewRecord(uint64(10+i), prev, b))
+		if err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+		prev = lsn
+	}
+	if err := l.Flush(l.EndLSN()); err != nil {
+		t.Fatal(err)
+	}
+	recs := readLog(t, l, FirstLSN)
+	if len(recs) != len(bodies) {
+		t.Fatalf("%d records, want %d", len(recs), len(bodies))
+	}
+	for i, rec := range recs {
+		got, err := DecodeBody(rec)
+		if err != nil {
+			t.Fatalf("record %d: DecodeBody: %v", i, err)
+		}
+		if !sameBody(got, bodies[i]) {
+			t.Errorf("record %d: body = %+v, want %+v", i, got, bodies[i])
+		}
+		if rec.TxID != uint64(10+i) {
+			t.Errorf("record %d: TxID = %d, want %d", i, rec.TxID, 10+i)
+		}
+	}
+}
