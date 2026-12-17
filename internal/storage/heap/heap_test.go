@@ -16,6 +16,9 @@ import (
 // dizaines d'insertions suffisent à remplir plusieurs pages.
 const tupleSize = 1000
 
+// testRelID is the RelID of the heap files of the tests.
+const testRelID = 7
+
 // newFile crée un heap file neuf sur un pool de poolSize frames.
 func newFile(t *testing.T, poolSize int) (*File, *buffer.Pool) {
 	t.Helper()
@@ -25,7 +28,7 @@ func newFile(t *testing.T, poolSize int) (*File, *buffer.Pool) {
 	}
 	t.Cleanup(func() { _ = dm.Close() })
 	pool := buffer.New(dm, poolSize)
-	f, err := New(pool)
+	f, err := New(pool, testRelID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +45,7 @@ func insertN(t *testing.T, f *File, n int) []RID {
 	t.Helper()
 	rids := make([]RID, n)
 	for i := range n {
-		rid, err := f.Insert(makeTuple(i))
+		rid, err := f.Insert(nil, makeTuple(i))
 		if err != nil {
 			t.Fatalf("Insert(%d): %v", i, err)
 		}
@@ -87,7 +90,7 @@ func assertNoPinLeak(t *testing.T, pool *buffer.Pool, poolSize int) {
 func TestInsertGet(t *testing.T) {
 	f, _ := newFile(t, 4)
 	want := []byte("hello heap")
-	rid, err := f.Insert(want)
+	rid, err := f.Insert(nil, want)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +110,10 @@ func TestInsertGet(t *testing.T) {
 // dans une page -> ErrTupleTooLarge. Un tuple de exactement MaxTupleSize octets passe.
 func TestInsertTooLarge(t *testing.T) {
 	f, _ := newFile(t, 4)
-	if _, err := f.Insert(make([]byte, page.MaxTupleSize+1)); !errors.Is(err, ErrTupleTooLarge) {
+	if _, err := f.Insert(nil, make([]byte, page.MaxTupleSize+1)); !errors.Is(err, ErrTupleTooLarge) {
 		t.Errorf("err = %v, want ErrTupleTooLarge", err)
 	}
-	if _, err := f.Insert(make([]byte, page.MaxTupleSize)); err != nil {
+	if _, err := f.Insert(nil, make([]byte, page.MaxTupleSize)); err != nil {
 		t.Errorf("tuple de MaxTupleSize octets refusé : %v", err)
 	}
 }
@@ -183,7 +186,7 @@ func TestScanSkipsDeleted(t *testing.T) {
 	rids := insertN(t, f, 30)
 	deleted := map[int]bool{0: true, 12: true, 29: true}
 	for i := range deleted {
-		if err := f.Delete(rids[i]); err != nil {
+		if err := f.Delete(nil, rids[i]); err != nil {
 			t.Fatalf("Delete(%d): %v", i, err)
 		}
 	}
@@ -284,7 +287,7 @@ func TestIteratorClose(t *testing.T) {
 func TestDeleteThenGet(t *testing.T) {
 	f, _ := newFile(t, 4)
 	rids := insertN(t, f, 3)
-	if err := f.Delete(rids[1]); err != nil {
+	if err := f.Delete(nil, rids[1]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Get(rids[1]); !errors.Is(err, ErrNotFound) {
@@ -309,10 +312,10 @@ func TestGetUnknownSlot(t *testing.T) {
 func TestDeleteTwice(t *testing.T) {
 	f, _ := newFile(t, 4)
 	rids := insertN(t, f, 1)
-	if err := f.Delete(rids[0]); err != nil {
+	if err := f.Delete(nil, rids[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Delete(rids[0]); !errors.Is(err, ErrNotFound) {
+	if err := f.Delete(nil, rids[0]); !errors.Is(err, ErrNotFound) {
 		t.Errorf("2e Delete : err = %v, want ErrNotFound", err)
 	}
 }
@@ -344,14 +347,14 @@ func TestGetReturnsACopy(t *testing.T) {
 //	page.InvalidID : sinon le premier Insert échoue en cherchant la page InvalidID.
 func TestOpenEmptyHeapThenInsert(t *testing.T) {
 	f, pool := newFile(t, 3)
-	g, err := Open(pool, f.firstPage)
+	g, err := Open(pool, f.firstPage, testRelID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if g.firstPage != f.firstPage || g.lastPage != f.firstPage {
 		t.Errorf("first/last = %d/%d, want %d/%d", g.firstPage, g.lastPage, f.firstPage, f.firstPage)
 	}
-	rid, err := g.Insert([]byte("x"))
+	rid, err := g.Insert(nil, []byte("x"))
 	if err != nil {
 		t.Fatalf("Insert après Open : %v", err)
 	}
@@ -368,7 +371,7 @@ func TestOpenEmptyHeapThenInsert(t *testing.T) {
 func TestOpenFindsLastPage(t *testing.T) {
 	f, pool := newFile(t, 4)
 	insertN(t, f, 30)
-	g, err := Open(pool, f.firstPage)
+	g, err := Open(pool, f.firstPage, testRelID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +379,7 @@ func TestOpenFindsLastPage(t *testing.T) {
 		t.Fatalf("lastPage = %d, want %d", g.lastPage, f.lastPage)
 	}
 	for i := 30; i < 40; i++ {
-		if _, err := g.Insert(makeTuple(i)); err != nil {
+		if _, err := g.Insert(nil, makeTuple(i)); err != nil {
 			t.Fatalf("Insert(%d) : %v", i, err)
 		}
 	}
@@ -402,7 +405,7 @@ func TestOpenLastPageWithoutLiveTuples(t *testing.T) {
 	kept := 0
 	for i, rid := range rids {
 		if rid.Page == last {
-			if err := f.Delete(rid); err != nil {
+			if err := f.Delete(nil, rid); err != nil {
 				t.Fatal(err)
 			}
 			continue
@@ -413,7 +416,7 @@ func TestOpenLastPageWithoutLiveTuples(t *testing.T) {
 		t.Fatalf("le scénario suppose plusieurs pages (kept = %d)", kept)
 	}
 
-	g, err := Open(pool, f.firstPage)
+	g, err := Open(pool, f.firstPage, testRelID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +425,7 @@ func TestOpenLastPageWithoutLiveTuples(t *testing.T) {
 	}
 	// On remplit au-delà de la page vide pour forcer un nouveau chaînage.
 	for i := 100; i < 130; i++ {
-		if _, err := g.Insert(makeTuple(i)); err != nil {
+		if _, err := g.Insert(nil, makeTuple(i)); err != nil {
 			t.Fatalf("Insert(%d) : %v", i, err)
 		}
 	}
@@ -451,7 +454,7 @@ func TestOpenAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool := buffer.New(dm, 4)
-	f, err := New(pool)
+	f, err := New(pool, testRelID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +471,7 @@ func TestOpenAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = dm2.Close() }()
-	g, err := Open(buffer.New(dm2, 4), f.firstPage)
+	g, err := Open(buffer.New(dm2, 4), f.firstPage, testRelID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +493,7 @@ func TestOpenNoPinLeak(t *testing.T) {
 	const poolSize = 3
 	f, pool := newFile(t, poolSize)
 	insertN(t, f, 60)
-	if _, err := Open(pool, f.firstPage); err != nil {
+	if _, err := Open(pool, f.firstPage, testRelID); err != nil {
 		t.Fatal(err)
 	}
 	assertNoPinLeak(t, pool, poolSize)
@@ -501,7 +504,7 @@ func TestOpenNoPinLeak(t *testing.T) {
 func TestOpenUnknownPage(t *testing.T) {
 	const poolSize = 3
 	_, pool := newFile(t, poolSize)
-	if _, err := Open(pool, 9999); err == nil {
+	if _, err := Open(pool, 9999, testRelID); err == nil {
 		t.Error("Open d'une page inexistante doit renvoyer une erreur")
 	}
 	assertNoPinLeak(t, pool, poolSize)

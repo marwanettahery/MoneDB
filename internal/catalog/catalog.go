@@ -27,6 +27,10 @@ var (
 	ErrCorrupt = errors.New("catalog: corrupt metadata")
 )
 
+// SystemRelID is the RelID of the system heap file, the one that holds the
+// descriptions of the tables. The tables have the IDs 1, 2, 3...: 0 is not one.
+const SystemRelID uint32 = 0
+
 // SystemPage is the page that holds the first page of the catalog's own heap
 // file. On a brand new database file it is the very first page allocated (ID 0).
 const SystemPage page.ID = 0
@@ -94,7 +98,7 @@ func Open(pool *buffer.Pool) (*Catalog, error) {
 	c.mu = sync.Mutex{}
 	c.nextID = 1
 	if pool.NumPages() == 0 { // bd vide
-		h, err := heap.New(pool)
+		h, err := heap.New(pool, SystemRelID)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +113,7 @@ func Open(pool *buffer.Pool) (*Catalog, error) {
 		c.rids = map[string]heap.RID{}
 
 	} else {
-		h, err := heap.Open(pool, SystemPage)
+		h, err := heap.Open(pool, SystemPage, SystemRelID)
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +134,7 @@ func Open(pool *buffer.Pool) (*Catalog, error) {
 			if _, exists := c.tables[table.Name]; exists {
 				return nil, ErrCorrupt
 			}
-			table.heap, err = heap.Open(pool, table.FirstPage)
+			table.heap, err = heap.Open(pool, table.FirstPage, table.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -161,15 +165,15 @@ func (c *Catalog) CreateTable(name string, columns []Column) (*Table, error) {
 	if _, exists := c.tables[name]; exists {
 		return nil, ErrTableExists
 	}
-	h, err := heap.New(c.pool)
+	id := c.nextID
+	h, err := heap.New(c.pool, id)
 	if err != nil {
 		return nil, err
 	}
 	firstPage := h.FirstPage()
-	table := &Table{Name: name, FirstPage: firstPage, heap: h, Columns: slices.Clone(columns)}
-	table.ID = c.nextID
+	table := &Table{ID: id, Name: name, FirstPage: firstPage, heap: h, Columns: slices.Clone(columns)}
 	c.nextID++
-	catalogRID, err := c.system.Insert(encodeTable(table))
+	catalogRID, err := c.system.Insert(nil, encodeTable(table))
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +205,7 @@ func (c *Catalog) DropTable(name string) error {
 		return ErrTableNotFound
 	}
 
-	if err := c.system.Delete(c.rids[name]); err != nil {
+	if err := c.system.Delete(nil, c.rids[name]); err != nil {
 		return err
 	}
 	delete(c.tables, name)

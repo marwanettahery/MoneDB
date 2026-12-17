@@ -31,7 +31,7 @@
 // # What the records hold
 //
 // This package does not interpret Data, except through the bodies defined in
-// body.go (Insert, Delete, Commit, Abort, CreateTable, DropTable): the types
+// body.go (Insert, Delete, Commit, Abort, CreateTable, DropTable, LinkPage): the types
 // of the records written by the engine, and the layout of their Data. A table is
 // designated there by its RelID, the stable number given by the catalog.
 //

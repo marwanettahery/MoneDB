@@ -131,6 +131,21 @@ func (page *Page) Header() (Header, error) {
 	return header, nil
 }
 
+// LSN returns the LSN stored in the header: the LSN of the last record of the
+// write-ahead log that changed this page, or 0 if no record did. It is read
+// from the page without checking the rest of the header.
+func (page *Page) LSN() uint64 {
+	return binary.LittleEndian.Uint64(page.Data[4:12])
+}
+
+// SetLSN stores lsn in the header, and changes nothing else in the page. The
+// caller sets it after logging a change, to the LSN of the record of the change:
+// the buffer pool will not write the page to disk before the log is durable up to
+// this LSN, and recovery skips the records that the page already has.
+func (page *Page) SetLSN(lsn uint64) {
+	binary.LittleEndian.PutUint64(page.Data[4:12], lsn)
+}
+
 // FromBytes builds a page from exactly Size bytes (e.g. read from disk).
 func FromBytes(data []byte) (*Page, error) {
 	if len(data) != Size {

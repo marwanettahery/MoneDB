@@ -36,6 +36,9 @@ func sameBody(a, b Body) bool {
 	case DropTable:
 		y, ok := b.(DropTable)
 		return ok && x == y
+	case LinkPage:
+		y, ok := b.(LinkPage)
+		return ok && x == y
 	}
 	return false
 }
@@ -58,6 +61,8 @@ func sampleBodies() map[string]Body {
 		"create table no col": CreateTable{RelID: 5, FirstPage: 13, Name: "t"},
 		"create table empty":  CreateTable{},
 		"create table many":   manyColumns(500),
+		"link page":           LinkPage{RelID: 3, Page: 11, Next: 12},
+		"link page max":       LinkPage{RelID: 1<<32 - 1, Page: 1<<32 - 1, Next: 1<<32 - 2},
 	}
 }
 
@@ -81,6 +86,7 @@ func TestBodyTypes(t *testing.T) {
 		{Abort{}, 4},
 		{CreateTable{}, 5},
 		{DropTable{}, 6},
+		{LinkPage{}, 7},
 	}
 	for _, tc := range tests {
 		if got := tc.body.Type(); got != tc.want {
@@ -125,6 +131,14 @@ func TestEncodeCreateTableLayout(t *testing.T) {
 func TestEncodeOtherLayouts(t *testing.T) {
 	if got, want := (DropTable{RelID: 0x01020304}).Encode(), []byte{4, 3, 2, 1}; !bytes.Equal(got, want) {
 		t.Errorf("DropTable.Encode() = % x, want % x", got, want)
+	}
+	want := []byte{
+		0x04, 0x03, 0x02, 0x01, // RelID 0x01020304
+		0x0d, 0x0c, 0x0b, 0x0a, // Page 0x0a0b0c0d
+		0x08, 0x07, 0x06, 0x05, // Next 0x05060708
+	}
+	if got := (LinkPage{RelID: 0x01020304, Page: 0x0a0b0c0d, Next: 0x05060708}).Encode(); !bytes.Equal(got, want) {
+		t.Errorf("LinkPage.Encode() = % x, want % x", got, want)
 	}
 	if got := (Commit{}).Encode(); len(got) != 0 {
 		t.Errorf("Commit.Encode() = % x, want nothing", got)
@@ -219,6 +233,9 @@ func TestDecodeBodyMalformed(t *testing.T) {
 		"drop table, 3 bytes":       {TypeDropTable, make([]byte, 3)},
 		"drop table, 5 bytes":       {TypeDropTable, make([]byte, 5)},
 		"drop table, empty":         {TypeDropTable, nil},
+		"link page, 11 bytes":       {TypeLinkPage, make([]byte, 11)},
+		"link page, 13 bytes":       {TypeLinkPage, make([]byte, 13)},
+		"link page, empty":          {TypeLinkPage, nil},
 		"create table, a byte left": {TypeCreateTable, append(append([]byte{}, create...), 0)},
 		"create table, 65535 columns announced": {TypeCreateTable, []byte{
 			1, 0, 0, 0, 2, 0, 0, 0, 0, 0, // RelID, FirstPage, empty name
@@ -239,7 +256,7 @@ func TestDecodeBodyMalformed(t *testing.T) {
 
 // TestDecodeBodyUnknownType : a type that is not one of ours.
 func TestDecodeBodyUnknownType(t *testing.T) {
-	for _, typ := range []Type{0, 7, 100, 255} {
+	for _, typ := range []Type{0, 8, 100, 255} {
 		if _, err := DecodeBody(Record{Type: typ, Data: []byte{1, 2, 3, 4}}); !errors.Is(err, ErrUnknownType) {
 			t.Errorf("type %d: err = %v, want ErrUnknownType", typ, err)
 		}
@@ -262,7 +279,7 @@ func TestDecodeBodyAnyBytes(t *testing.T) {
 				data[j] = byte(rng.Intn(4))
 			}
 		}
-		typ := Type(1 + rng.Intn(6))
+		typ := Type(1 + rng.Intn(7))
 		body, err := DecodeBody(Record{Type: typ, Data: data})
 		if err != nil {
 			if !errors.Is(err, ErrBadBody) {
@@ -292,6 +309,7 @@ func TestBodiesThroughTheLog(t *testing.T) {
 		Insert{RelID: 1, Page: 5, Slot: 1, Tuple: bytes.Repeat([]byte("b"), 600)}, // spans segments
 		Delete{RelID: 1, Page: 5, Slot: 0, Tuple: []byte("alice")},
 		Commit{},
+		LinkPage{RelID: 1, Page: 5, Next: 6},
 		DropTable{RelID: 1},
 		Abort{},
 	}

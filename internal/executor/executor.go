@@ -123,7 +123,7 @@ func (e *Executor) execInsert(s *ast.InsertStmt) (*Result, error) {
 	// Second loop: write the rows.
 	res := &Result{}
 	for _, buf := range encoded {
-		if _, err := table.Heap().Insert(buf); err != nil {
+		if _, err := table.Heap().Insert(nil, buf); err != nil {
 			return nil, err
 		}
 		res.Affected++
@@ -229,7 +229,7 @@ func (e *Executor) execDelete(s *ast.DeleteStmt) (*Result, error) {
 		return nil, err
 	}
 	for _, rid := range rids {
-		if err := table.Heap().Delete(rid); err != nil {
+		if err := table.Heap().Delete(nil, rid); err != nil {
 			return nil, err
 		}
 		res.Affected++
@@ -336,11 +336,11 @@ func (e *Executor) execUpdate(s *ast.UpdateStmt) (*Result, error) {
 	}
 	for k, rid := range rids { // phase 2 : écrire
 		// d'abord le nouveau...
-		if _, err := h.Insert(newTuples[k]); err != nil {
+		if _, err := h.Insert(nil, newTuples[k]); err != nil {
 			return nil, err
 		}
 		// ...puis l'ancien
-		if err := h.Delete(rid); err != nil {
+		if err := h.Delete(nil, rid); err != nil {
 			return nil, err
 		}
 	}

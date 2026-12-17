@@ -30,6 +30,8 @@ const (
 	TypeCreateTable Type = 5
 	// TypeDropTable: a table was dropped.
 	TypeDropTable Type = 6
+	// TypeLinkPage: a page was added to the heap file of a table.
+	TypeLinkPage Type = 7
 )
 
 // tupleBodyHeaderSize is the size of what comes before the tuple in the body of
@@ -111,6 +113,23 @@ type DropTable struct {
 	RelID uint32
 }
 
+// LinkPage says that the page Next was added to the heap file of the table
+// RelID, after the page Page: the NextPage of Page is now Next. The tuples of a
+// heap file are reached by following these links, so a page that is not linked
+// is lost, and redo needs to know about the link as it needs to know about the
+// tuples.
+//
+// Layout of the Data:
+//
+//	0       4     RelID
+//	4       4     Page
+//	8       4     Next
+type LinkPage struct {
+	RelID uint32
+	Page  uint32
+	Next  uint32
+}
+
 // Type implements Body.
 func (Insert) Type() Type { return TypeInsert }
 
@@ -128,6 +147,9 @@ func (CreateTable) Type() Type { return TypeCreateTable }
 
 // Type implements Body.
 func (DropTable) Type() Type { return TypeDropTable }
+
+// Type implements Body.
+func (LinkPage) Type() Type { return TypeLinkPage }
 
 // Encode implements Body.
 func (r Insert) Encode() []byte {
@@ -226,6 +248,12 @@ func DecodeBody(r Record) (Body, error) {
 			return nil, ErrBadBody
 		}
 		return Commit{}, nil
+	case TypeLinkPage:
+		link, err := decodeLinkPage(r.Data)
+		if err != nil {
+			return nil, err
+		}
+		return link, nil
 	case TypeAbort:
 		if len(r.Data) != 0 {
 			return nil, ErrBadBody
@@ -307,4 +335,25 @@ func decodeDropTable(b []byte) (DropTable, error) {
 		return DropTable{}, ErrBadBody
 	}
 	return DropTable{RelID: binary.LittleEndian.Uint32(b)}, nil
+}
+
+// Encode implements Body.
+func (r LinkPage) Encode() []byte {
+	var buffer []byte
+	buffer = binary.LittleEndian.AppendUint32(buffer, r.RelID)
+	buffer = binary.LittleEndian.AppendUint32(buffer, r.Page)
+	buffer = binary.LittleEndian.AppendUint32(buffer, r.Next)
+	return buffer
+}
+
+// decodeLinkPage is the inverse of LinkPage.Encode.
+func decodeLinkPage(b []byte) (LinkPage, error) {
+	if len(b) != 12 {
+		return LinkPage{}, ErrBadBody
+	}
+	return LinkPage{
+		RelID: binary.LittleEndian.Uint32(b[0:4]),
+		Page:  binary.LittleEndian.Uint32(b[4:8]),
+		Next:  binary.LittleEndian.Uint32(b[8:12]),
+	}, nil
 }

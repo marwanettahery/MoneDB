@@ -8,10 +8,19 @@ import (
 
 	"github.com/marwanettahery/MoneDB/internal/storage/disk"
 	"github.com/marwanettahery/MoneDB/internal/storage/page"
+	"github.com/marwanettahery/MoneDB/internal/wal"
 )
 
 // ErrNoFreeFrame is returned when every frame is pinned, so no page can be evicted.
 var ErrNoFreeFrame = errors.New("buffer: all frames are pinned")
+
+// LogFlusher is what the pool needs from the write-ahead log: to make it durable
+// up to a record. *wal.Log is one.
+type LogFlusher interface {
+	// Flush returns once every record whose LSN is at most upTo is on stable
+	// storage.
+	Flush(upTo wal.LSN) error
+}
 
 type frame struct {
 	page     *page.Page
@@ -30,6 +39,7 @@ type Pool struct {
 	pageTable map[page.ID]int // id de page -> indice de frame
 	freeList  []int           // indices des frames vides (au départ : toutes)
 	lru       *list.List      // frames non épinglées, de la moins à la plus récente
+	log       LogFlusher
 }
 
 // New returns a Pool of size frames that reads and writes pages through dm.
@@ -39,6 +49,17 @@ func New(dm *disk.Manager, size int) *Pool {
 		p.freeList = append(p.freeList, i)
 	}
 	return p
+}
+
+// SetLog connects the pool to the write-ahead log. From then on, the pool never
+// writes a page to disk before the log is durable up to the LSN of the page (the
+// LSN of the last record that changed it): this is the rule that lets recovery
+// undo what a crash left on disk. SetLog(nil) disconnects the log, which is the
+// state of a new pool.
+func (p *Pool) SetLog(l LogFlusher) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.log = l
 }
 
 // FetchPage returns page id, reading it from disk if it is not cached.
@@ -150,7 +171,9 @@ func (p *Pool) FlushPage(id page.ID) error {
 	return p.flushPage(id)
 }
 
-// flushPage does the work of FlushPage. The caller must hold p.mu.
+// flushPage does the work of FlushPage. The caller must hold p.mu. Every write
+// of a page goes through it (FlushPage, FlushAll, eviction), so this is where
+// the log must be made durable before the page.
 func (p *Pool) flushPage(id page.ID) error {
 	pageIndice, ok := p.pageTable[id]
 	if !ok {
@@ -161,6 +184,15 @@ func (p *Pool) flushPage(id page.ID) error {
 		return nil
 	}
 	page := frame.page
+	if p.log != nil {
+		lsn := page.LSN()
+		if lsn != 0 {
+			if err := p.log.Flush(wal.LSN(lsn)); err != nil {
+				return err
+			}
+		}
+
+	}
 	err := p.disk.Write(page)
 	if err != nil {
 		return err

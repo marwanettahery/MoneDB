@@ -199,7 +199,7 @@ func TestTablesHaveSeparateHeaps(t *testing.T) {
 	if a.FirstPage == b.FirstPage {
 		t.Fatal("a et b partagent la même première page")
 	}
-	if _, err := a.Heap().Insert([]byte("row of a")); err != nil {
+	if _, err := a.Heap().Insert(nil, []byte("row of a")); err != nil {
 		t.Fatal(err)
 	}
 	it := b.Heap().Scan()
@@ -231,7 +231,7 @@ func TestPersistAcrossReopen(t *testing.T) {
 	if err := c.DropTable("tmp"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := users.Heap().Insert([]byte("alice")); err != nil {
+	if _, err := users.Heap().Insert(nil, []byte("alice")); err != nil {
 		t.Fatal(err)
 	}
 	closeDB()

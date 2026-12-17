@@ -5,6 +5,7 @@ import (
 
 	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
 	"github.com/marwanettahery/MoneDB/internal/storage/page"
+	"github.com/marwanettahery/MoneDB/internal/wal"
 )
 
 // Errors returned by File methods.
@@ -21,16 +22,26 @@ type RID struct {
 	Slot uint16
 }
 
+// Logger is where a heap file writes the records of its changes: a transaction
+// (*txn.Tx is one). Insert and Delete take one, or nil for a change that is not
+// logged (a change that nothing needs to recover or to replicate).
+type Logger interface {
+	// Append writes a record to the log and returns its LSN.
+	Append(b wal.Body) (wal.LSN, error)
+}
+
 // File is a heap file: the set of pages that store the tuples of one table.
 // It reaches pages only through the buffer pool.
 type File struct {
-	pool      *buffer.Pool //nolint:unused // used once the methods are implemented
+	pool      *buffer.Pool
+	relID     uint32
 	firstPage page.ID
 	lastPage  page.ID
 }
 
-// New creates a heap file on top of pool, or opens an existing one.
-func New(pool *buffer.Pool) (*File, error) {
+// New creates a heap file on top of pool. relID is the RelID of the table that
+// owns the file: the records of its changes carry it.
+func New(pool *buffer.Pool, relID uint32) (*File, error) {
 	p, err := pool.NewPage()
 	if err != nil {
 		return nil, err
@@ -39,7 +50,7 @@ func New(pool *buffer.Pool) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	fileheap := &File{pool: pool, firstPage: pHeader.ID, lastPage: pHeader.ID}
+	fileheap := &File{pool: pool, relID: relID, firstPage: pHeader.ID, lastPage: pHeader.ID}
 	defer func() { _ = pool.Unpin(pHeader.ID, false) }()
 	return fileheap, nil
 }
@@ -48,10 +59,11 @@ func New(pool *buffer.Pool) (*File, error) {
 // to reopen the file later with Open.
 func (f *File) FirstPage() page.ID { return f.firstPage }
 
-// Open reopens an existing heap file whose first page is firstPage.
+// Open reopens an existing heap file whose first page is firstPage, and that
+// belongs to the table relID.
 // It walks the chain of pages (NextPage) to find the last one, which is where
 // Insert appends; the file itself is not read, only the page headers.
-func Open(pool *buffer.Pool, firstPage page.ID) (*File, error) {
+func Open(pool *buffer.Pool, firstPage page.ID, relID uint32) (*File, error) {
 	id := firstPage
 	for {
 		p, err := pool.FetchPage(id)
@@ -64,7 +76,7 @@ func Open(pool *buffer.Pool, firstPage page.ID) (*File, error) {
 			return nil, err
 		}
 		if h.NextPage == page.InvalidID {
-			return &File{pool: pool, firstPage: firstPage, lastPage: id}, nil
+			return &File{pool: pool, relID: relID, firstPage: firstPage, lastPage: id}, nil
 		}
 		id = h.NextPage
 	}
@@ -72,9 +84,19 @@ func Open(pool *buffer.Pool, firstPage page.ID) (*File, error) {
 
 // Insert stores tuple in a page with enough room (adding a page if needed)
 // and returns its RID. It returns ErrTupleTooLarge if the tuple can never fit.
-func (f *File) Insert(tuple []byte) (RID, error) {
+//
+// With a Logger, the change is written ahead: the record is appended to the log
+// first, and the page is changed only if that succeeded, so a failure leaves the
+// file as it was. The page then gets the LSN of the record. Adding a page to the
+// file is a change of its own, with its own record (LinkPage), before the one of
+// the tuple. With a nil Logger, nothing is logged and the LSN of the pages is
+// left alone.
+func (f *File) Insert(tx Logger, tuple []byte) (RID, error) {
 	if len(tuple) > page.MaxTupleSize {
 		return RID{}, ErrTupleTooLarge
+	}
+	if len(tuple) == 0 {
+		return RID{}, page.ErrEmptyTuple
 	}
 	lastID := f.lastPage // copy: f.lastPage changes below, the defer must unpin this page
 	p, err := f.pool.FetchPage(lastID)
@@ -83,7 +105,24 @@ func (f *File) Insert(tuple []byte) (RID, error) {
 	}
 	dirty := false // becomes true only when p is really modified
 	defer func() { _ = f.pool.Unpin(lastID, dirty) }()
-
+	var lastLsn wal.LSN
+	if len(tuple) <= p.FreeSpace() {
+		if tx != nil {
+			insertLog := wal.Insert{}
+			insertLog.RelID = f.relID
+			insertLog.Tuple = tuple
+			header, err := p.Header()
+			if err != nil {
+				return RID{}, err
+			}
+			insertLog.Slot = header.NumSlots
+			insertLog.Page = uint32(header.ID)
+			lastLsn, err = tx.Append(insertLog)
+			if err != nil {
+				return RID{}, err
+			}
+		}
+	}
 	slot, err := p.Insert(tuple)
 	if err != nil {
 		if err == page.ErrPageFull {
@@ -96,24 +135,53 @@ func (f *File) Insert(tuple []byte) (RID, error) {
 				// cannot happen on a fresh page; its ID is unknown so it cannot be unpinned
 				return RID{}, err
 			}
-			newID := pageHeader.ID
-			defer func() { _ = f.pool.Unpin(newID, true) }()
-
-			slot, err = newPage.Insert(tuple)
-			if err != nil {
-				return RID{}, err
-			}
 			pHeader, err := p.Header()
 			if err != nil {
 				return RID{}, err
 			}
+			newID := pageHeader.ID
+			defer func() { _ = f.pool.Unpin(newID, true) }()
+			var linkLsn wal.LSN
+			if tx != nil {
+				linkPage := wal.LinkPage{}
+				linkPage.Page = uint32(pHeader.ID)
+				linkPage.Next = uint32(newID)
+				linkPage.RelID = f.relID
+				linkLsn, err = tx.Append(linkPage)
+				if err != nil {
+					return RID{}, err
+				}
+				insertLog := wal.Insert{}
+				insertLog.RelID = f.relID
+				insertLog.Tuple = tuple
+				insertLog.Slot = pageHeader.NumSlots
+				insertLog.Page = uint32(pageHeader.ID)
+				lastLsn, err = tx.Append(insertLog)
+				if err != nil {
+					return RID{}, err
+				}
+			}
+			slot, err = newPage.Insert(tuple)
+			if err != nil {
+				return RID{}, err
+			}
+			if tx != nil {
+				newPage.SetLSN(uint64(lastLsn))
+			}
+
 			pHeader.NextPage = newID
 			p.SetHeader(pHeader)
+			if tx != nil {
+				p.SetLSN(uint64(linkLsn))
+			}
 			dirty = true
 			f.lastPage = newID
 			return RID{Page: newID, Slot: slot}, nil
 		}
 		return RID{}, err
+	}
+	if tx != nil {
+		p.SetLSN(uint64(lastLsn))
 	}
 	dirty = true
 	return RID{Page: lastID, Slot: slot}, nil
@@ -138,27 +206,44 @@ func (f *File) Get(rid RID) ([]byte, error) {
 	return append([]byte(nil), data...), nil
 }
 
-// Delete removes the tuple stored at rid, or returns ErrNotFound.
-func (f *File) Delete(rid RID) error {
+// Delete removes the tuple stored at rid, or returns ErrNotFound. With a Logger,
+// the change is written ahead like the one of Insert, and the record carries the
+// tuple that is removed. Nothing is logged for a delete that fails.
+func (f *File) Delete(tx Logger, rid RID) error {
 	p, err := f.pool.FetchPage(rid.Page)
 	if err != nil {
 		return err
 	}
 	dirty := false // becomes true only when a tuple was really deleted
 	defer func() { _ = f.pool.Unpin(rid.Page, dirty) }()
-
+	data, err := p.Get(rid.Slot)
 	// page.Delete does not report an already deleted slot: check it exists first.
-	if _, err := p.Get(rid.Slot); err != nil {
+	if err != nil {
 		if errors.Is(err, page.ErrInvalidSlot) {
 			return ErrNotFound
 		}
 		return err
+	}
+	var lastLsn wal.LSN
+	if tx != nil {
+		deleteLog := wal.Delete{}
+		deleteLog.Slot = rid.Slot
+		deleteLog.Page = uint32(rid.Page)
+		deleteLog.Tuple = data
+		deleteLog.RelID = f.relID
+		lastLsn, err = tx.Append(deleteLog)
+		if err != nil {
+			return err
+		}
 	}
 	if err := p.Delete(rid.Slot); err != nil {
 		if errors.Is(err, page.ErrInvalidSlot) {
 			return ErrNotFound
 		}
 		return err
+	}
+	if tx != nil {
+		p.SetLSN(uint64(lastLsn))
 	}
 	dirty = true
 	return nil
