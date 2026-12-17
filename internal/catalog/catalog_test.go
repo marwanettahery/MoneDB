@@ -62,7 +62,7 @@ func newCatalog(t *testing.T) *Catalog {
 //	le même nom, les mêmes colonnes dans le même ordre, et un heap utilisable.
 func TestCreateAndGetTable(t *testing.T) {
 	c := newCatalog(t)
-	created, err := c.CreateTable("users", usersCols)
+	created, err := c.CreateTable(nil, "users", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,13 +90,13 @@ func TestCreateAndGetTable(t *testing.T) {
 // Le nom est sensible à la casse : "Users" et "users" sont deux tables.
 func TestCreateTableDuplicate(t *testing.T) {
 	c := newCatalog(t)
-	if _, err := c.CreateTable("users", usersCols); err != nil {
+	if _, err := c.CreateTable(nil, "users", usersCols); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.CreateTable("users", usersCols); !errors.Is(err, ErrTableExists) {
+	if _, err := c.CreateTable(nil, "users", usersCols); !errors.Is(err, ErrTableExists) {
 		t.Errorf("err = %v, want ErrTableExists", err)
 	}
-	if _, err := c.CreateTable("Users", usersCols); err != nil {
+	if _, err := c.CreateTable(nil, "Users", usersCols); err != nil {
 		t.Errorf("Users et users doivent être distinctes : %v", err)
 	}
 }
@@ -118,7 +118,7 @@ func TestCreateTableInvalidSchema(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCatalog(t)
-			if _, err := c.CreateTable(tc.table, tc.cols); !errors.Is(err, ErrInvalidSchema) {
+			if _, err := c.CreateTable(nil, tc.table, tc.cols); !errors.Is(err, ErrInvalidSchema) {
 				t.Fatalf("err = %v, want ErrInvalidSchema", err)
 			}
 			if _, err := c.GetTable(tc.table); !errors.Is(err, ErrTableNotFound) {
@@ -144,7 +144,7 @@ func TestListTables(t *testing.T) {
 		t.Fatalf("base neuve : %d tables", len(got))
 	}
 	for _, name := range []string{"orders", "users", "accounts"} {
-		if _, err := c.CreateTable(name, usersCols); err != nil {
+		if _, err := c.CreateTable(nil, name, usersCols); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -162,20 +162,20 @@ func TestListTables(t *testing.T) {
 // renvoie ErrTableNotFound, et le nom peut être réutilisé avec un autre schéma.
 func TestDropTable(t *testing.T) {
 	c := newCatalog(t)
-	if _, err := c.CreateTable("users", usersCols); err != nil {
+	if _, err := c.CreateTable(nil, "users", usersCols); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.DropTable("users"); err != nil {
+	if err := c.DropTable(nil, "users"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.GetTable("users"); !errors.Is(err, ErrTableNotFound) {
 		t.Errorf("GetTable après Drop : err = %v", err)
 	}
-	if err := c.DropTable("users"); !errors.Is(err, ErrTableNotFound) {
+	if err := c.DropTable(nil, "users"); !errors.Is(err, ErrTableNotFound) {
 		t.Errorf("2e DropTable : err = %v, want ErrTableNotFound", err)
 	}
 	other := []Column{{Name: "x", Type: types.Int}}
-	tbl, err := c.CreateTable("users", other)
+	tbl, err := c.CreateTable(nil, "users", other)
 	if err != nil {
 		t.Fatalf("recréation : %v", err)
 	}
@@ -188,11 +188,11 @@ func TestDropTable(t *testing.T) {
 // Une ligne insérée dans "a" ne doit pas apparaître dans le scan de "b".
 func TestTablesHaveSeparateHeaps(t *testing.T) {
 	c := newCatalog(t)
-	a, err := c.CreateTable("a", usersCols)
+	a, err := c.CreateTable(nil, "a", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := c.CreateTable("b", usersCols)
+	b, err := c.CreateTable(nil, "b", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,17 +218,17 @@ func TestPersistAcrossReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	c, closeDB := openDB(t, path)
 	defer closeDB()
-	users, err := c.CreateTable("users", usersCols)
+	users, err := c.CreateTable(nil, "users", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.CreateTable("tmp", usersCols); err != nil {
+	if _, err := c.CreateTable(nil, "tmp", usersCols); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.CreateTable("orders", []Column{{Name: "total", Type: types.Int}}); err != nil {
+	if _, err := c.CreateTable(nil, "orders", []Column{{Name: "total", Type: types.Int}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.DropTable("tmp"); err != nil {
+	if err := c.DropTable(nil, "tmp"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := users.Heap().Insert(nil, []byte("alice")); err != nil {
@@ -275,7 +275,7 @@ func TestManyTables(t *testing.T) {
 	const n = 200
 	for i := range n {
 		cols := []Column{{Name: fmt.Sprintf("col_%0300d", i), Type: types.Int}}
-		if _, err := c.CreateTable(fmt.Sprintf("table_%03d", i), cols); err != nil {
+		if _, err := c.CreateTable(nil, fmt.Sprintf("table_%03d", i), cols); err != nil {
 			t.Fatalf("CreateTable %d: %v", i, err)
 		}
 	}
@@ -294,7 +294,7 @@ func TestManyTables(t *testing.T) {
 // TestColumnIndex : position (à partir de 0) d'une colonne par son nom.
 func TestColumnIndex(t *testing.T) {
 	c := newCatalog(t)
-	tbl, err := c.CreateTable("users", usersCols)
+	tbl, err := c.CreateTable(nil, "users", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}

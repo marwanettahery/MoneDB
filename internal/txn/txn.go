@@ -21,6 +21,35 @@ type Log interface {
 
 var _ Log = (*wal.Log)(nil)
 
+// NextTxID returns the id that the next transaction must have so that no id of
+// the log is ever reused: one more than the largest TxID of the records of l, or
+// 1 for an empty log. A server calls it when it starts, to give the result to
+// NewManager.
+//
+// It reads the records that are in the files of the log (the Reader does not see
+// those that are still in the buffer of l), which is all of them right after
+// Open. It reads the whole log, which is fine until recovery, which reads it
+// anyway, takes this over.
+func NextTxID(l *wal.Log) (uint64, error) {
+	r, err := l.NewReader(wal.FirstLSN)
+
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = r.Close() }()
+	var nextTxID uint64
+	for r.Next() {
+		if r.Record().TxID > nextTxID {
+			nextTxID = r.Record().TxID
+		}
+	}
+	if err := r.Err(); err != nil {
+		return 0, err
+	}
+	nextTxID++
+	return nextTxID, nil
+}
+
 // Manager gives the transactions their ids and the log they write to. It is
 // safe for concurrent use; a Tx is not (one goroutine at a time).
 type Manager struct {

@@ -12,6 +12,7 @@ import (
 	"github.com/marwanettahery/MoneDB/internal/storage/heap"
 	"github.com/marwanettahery/MoneDB/internal/storage/page"
 	"github.com/marwanettahery/MoneDB/internal/types"
+	"github.com/marwanettahery/MoneDB/internal/wal"
 )
 
 // Errors returned by the Catalog.
@@ -155,7 +156,12 @@ func Open(pool *buffer.Pool) (*Catalog, error) {
 // CreateTable registers a new table and allocates its heap file. The
 // description is persisted in the system heap. It returns ErrTableExists if
 // the name is taken and ErrInvalidSchema if the schema is not valid.
-func (c *Catalog) CreateTable(name string, columns []Column) (*Table, error) {
+//
+// With a Logger (a transaction), the change is logged: a CreateTable record
+// (the table, for replication) and the records of the insert of its description
+// in the system heap (the page, for recovery), and nothing is changed if a record
+// cannot be written. With a nil Logger, nothing is logged.
+func (c *Catalog) CreateTable(tx heap.Logger, name string, columns []Column) (*Table, error) {
 	err := validateSchema(name, columns)
 	if err != nil {
 		return nil, err
@@ -173,7 +179,16 @@ func (c *Catalog) CreateTable(name string, columns []Column) (*Table, error) {
 	firstPage := h.FirstPage()
 	table := &Table{ID: id, Name: name, FirstPage: firstPage, heap: h, Columns: slices.Clone(columns)}
 	c.nextID++
-	catalogRID, err := c.system.Insert(nil, encodeTable(table))
+	if tx != nil {
+		cols := make([]wal.Column, len(columns))
+		for i, col := range columns {
+			cols[i] = wal.Column{Name: col.Name, Type: uint8(col.Type)}
+		}
+		if _, err := tx.Append(wal.CreateTable{RelID: id, FirstPage: uint32(firstPage), Name: name, Columns: cols}); err != nil {
+			return nil, err
+		}
+	}
+	catalogRID, err := c.system.Insert(tx, encodeTable(table))
 	if err != nil {
 		return nil, err
 	}
@@ -197,15 +212,23 @@ func (c *Catalog) GetTable(name string) (*Table, error) {
 // DropTable removes the table from the catalog (its description is deleted
 // from the system heap), or returns ErrTableNotFound. The name can then be
 // reused. Freeing the pages of the table's heap is out of scope for now.
-func (c *Catalog) DropTable(name string) error {
+//
+// With a Logger, a DropTable record and the records of the delete of the
+// description in the system heap are logged, as for CreateTable. A table that
+// does not exist logs nothing.
+func (c *Catalog) DropTable(tx heap.Logger, name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.tables[name]
+	table, ok := c.tables[name]
 	if !ok {
 		return ErrTableNotFound
 	}
-
-	if err := c.system.Delete(nil, c.rids[name]); err != nil {
+	if tx != nil {
+		if _, err := tx.Append(wal.DropTable{RelID: table.ID}); err != nil {
+			return err
+		}
+	}
+	if err := c.system.Delete(tx, c.rids[name]); err != nil {
 		return err
 	}
 	delete(c.tables, name)

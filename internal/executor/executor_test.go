@@ -44,7 +44,7 @@ func openDB(t *testing.T, path string) (*Executor, func()) {
 			t.Fatalf("Close: %v", err)
 		}
 	}
-	return New(cat), closeDB
+	return New(cat, nil), closeDB
 }
 
 // newExec : une base neuve dans un dossier temporaire.

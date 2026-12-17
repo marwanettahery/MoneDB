@@ -23,11 +23,16 @@ import (
 	"github.com/marwanettahery/MoneDB/internal/sql/parser"
 	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
 	"github.com/marwanettahery/MoneDB/internal/storage/disk"
+	"github.com/marwanettahery/MoneDB/internal/txn"
+	"github.com/marwanettahery/MoneDB/internal/wal"
 )
 
 const (
 	// dbFileName is the name of the database file inside Config.DataDir.
 	dbFileName = "monedb.db"
+	// walDirName is the name of the directory of the write-ahead log inside
+	// Config.DataDir.
+	walDirName = "wal"
 	// poolSize is the number of pages kept in memory by the buffer pool.
 	poolSize = 64
 )
@@ -46,6 +51,7 @@ type Server struct {
 
 	disk *disk.Manager
 	pool *buffer.Pool
+	log  *wal.Log
 	exec *executor.Executor
 
 	// mu serializes the statements: the heap files are not safe for
@@ -57,38 +63,63 @@ type Server struct {
 //
 // It opens the file <DataDir>/monedb.db with disk.Open (created if it does not
 // exist), wraps it in a buffer pool of poolSize pages, opens the catalog on
-// that pool and builds the executor. On any error, the file it already opened
-// is closed before the error is returned.
+// that pool and builds the executor. On any error, what it already opened is
+// closed before the error is returned.
+//
+// It also opens the write-ahead log, in the directory <DataDir>/wal (wal.Open),
+// and connects it to the database:
+//
+//   - the pool writes the log before the pages (SetLog);
+//   - the transactions get ids that no record of the log has (txn.NextTxID, then
+//     txn.NewManager), so that they stay unique after a restart;
+//   - the executor runs every statement in a transaction (executor.New with the
+//     manager).
 func New(cfg Config, logger *slog.Logger) (*Server, error) {
 	dm, err := disk.Open(filepath.Join(cfg.DataDir, dbFileName))
 	if err != nil {
 		return nil, err
 	}
+	l, err := wal.Open(filepath.Join(cfg.DataDir, walDirName), wal.Options{})
+	if err != nil {
+		_ = dm.Close()
+		return nil, err
+	}
 	pool := buffer.New(dm, poolSize)
+	pool.SetLog(l)
 	cat, err := catalog.Open(pool)
 	if err != nil {
 		_ = dm.Close() // the file is open: do not leak it
+		_ = l.Close()
 		return nil, err
 	}
+	next, err := txn.NextTxID(l)
+	if err != nil {
+		_ = dm.Close() // the file is open: do not leak it
+		_ = l.Close()
+		return nil, err
+	}
+	txnManager := txn.NewManager(l, next)
 	return &Server{
 		cfg:    cfg,
 		logger: logger,
 		disk:   dm,
 		pool:   pool,
-		exec:   executor.New(cat),
+		log:    l,
+		exec:   executor.New(cat, txnManager),
 	}, nil
 }
 
 // Close makes the database durable and releases it: it writes every dirty page
-// of the buffer pool to disk (FlushAll), then closes the file. It must be
+// of the buffer pool to disk (FlushAll), then closes the file, then the log
+// (after the pages: FlushAll may have to flush the log first). It must be
 // called once, after ListenAndServe has returned.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	flushErr := s.pool.FlushAll()
 	closeErr := s.disk.Close()
-	return errors.Join(flushErr, closeErr)
-
+	logErr := s.log.Close()
+	return errors.Join(flushErr, closeErr, logErr)
 }
 
 // ListenAndServe listens on cfg.Addr (TCP) and serves the connections until ctx

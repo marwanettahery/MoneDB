@@ -10,6 +10,7 @@ import (
 	"github.com/marwanettahery/MoneDB/internal/sql/ast"
 	"github.com/marwanettahery/MoneDB/internal/storage/heap"
 	"github.com/marwanettahery/MoneDB/internal/storage/page"
+	"github.com/marwanettahery/MoneDB/internal/txn"
 	"github.com/marwanettahery/MoneDB/internal/types"
 )
 
@@ -47,29 +48,79 @@ type Result struct {
 // Executor runs parsed statements against a catalog. It is the first piece
 // that connects the parser, the catalog, the heap files and the row codec.
 type Executor struct {
-	cat *catalog.Catalog
+	cat  *catalog.Catalog
+	txns *txn.Manager
 }
 
-// New returns an Executor that works on cat.
-func New(cat *catalog.Catalog) *Executor {
-	return &Executor{cat: cat}
+// New returns an Executor that works on cat. With a transaction manager, every
+// statement is a transaction of its own and its changes are logged; with a nil
+// one (the tests that do not care about the log) nothing is logged.
+func New(cat *catalog.Catalog, txns *txn.Manager) *Executor {
+	return &Executor{cat: cat, txns: txns}
 }
 
-// Execute runs one statement and returns its result. It dispatches on the
-// statement type to execCreateTable, execInsert, execSelect, execDelete and execUpdate, and returns
-// ErrUnsupported for a nil statement or any other type.
+// Execute runs one statement and returns its result. Every statement is a
+// transaction (an implicit one: the client does not write BEGIN or COMMIT):
+//
+//   - without a transaction manager, the statement just runs, nothing is logged;
+//   - otherwise it begins a transaction, runs the statement with it (run), and
+//     commits if the statement succeeded. Once Commit returned, the statement is
+//     on stable storage: its records, and the commit record, are durable;
+//   - if the statement failed, the transaction is aborted (the error of Abort
+//     is not reported: the error of the statement is the one that matters) and
+//     the error of the statement is returned;
+//   - if Commit fails, the statement is reported as failed: it is not durable.
+//
+// A statement that writes nothing (a SELECT, a DELETE that matches no row)
+// leaves nothing in the log, whatever happens.
 func (e *Executor) Execute(stmt ast.Statement) (*Result, error) {
+	if e.txns == nil {
+		return e.run(nil, stmt)
+	}
+	tx, logger := e.begin()
+	res, err := e.run(logger, stmt)
+	if err != nil {
+		_ = tx.Abort()
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// begin starts the transaction of a statement. It returns the transaction, to
+// commit or abort it, and the same transaction as a heap.Logger, to give to the
+// functions that log. Without a transaction manager it returns nil twice.
+//
+// Careful with the second value: a nil *txn.Tx put in a heap.Logger is not a nil
+// heap.Logger (the interface holds a type), and the heap would call Append on
+// it. When there is no transaction, the Logger must be the nil interface.
+func (e *Executor) begin() (*txn.Tx, heap.Logger) {
+	if e.txns == nil {
+		return nil, nil
+	}
+	tx := e.txns.Begin()
+	return tx, tx
+}
+
+// run dispatches on the statement type to execCreateTable, execInsert,
+// execSelect, execDelete and execUpdate, and returns ErrUnsupported for a nil
+// statement or any other type. tx is where the statement logs its changes, nil
+// to log nothing.
+func (e *Executor) run(tx heap.Logger, stmt ast.Statement) (*Result, error) {
+
 	switch s := stmt.(type) {
 	case *ast.CreateTableStmt:
-		return e.execCreateTable(s)
+		return e.execCreateTable(tx, s)
 	case *ast.InsertStmt:
-		return e.execInsert(s)
+		return e.execInsert(tx, s)
 	case *ast.SelectStmt:
 		return e.execSelect(s)
 	case *ast.DeleteStmt:
-		return e.execDelete(s)
+		return e.execDelete(tx, s)
 	case *ast.UpdateStmt:
-		return e.execUpdate(s)
+		return e.execUpdate(tx, s)
 	default:
 		return nil, ErrUnsupported
 	}
@@ -79,12 +130,12 @@ func (e *Executor) Execute(stmt ast.Statement) (*Result, error) {
 // columnsFromDefs and calls catalog.CreateTable. The result is empty (no
 // columns, no rows, Affected 0). NOT NULL and PRIMARY KEY are ignored for now:
 // the catalog does not store them.
-func (e *Executor) execCreateTable(s *ast.CreateTableStmt) (*Result, error) {
+func (e *Executor) execCreateTable(tx heap.Logger, s *ast.CreateTableStmt) (*Result, error) {
 	cols, err := columnsFromDefs(s.Columns)
 	if err != nil {
 		return nil, err
 	}
-	_, err = e.cat.CreateTable(s.Name, cols)
+	_, err = e.cat.CreateTable(tx, s.Name, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +149,7 @@ func (e *Executor) execCreateTable(s *ast.CreateTableStmt) (*Result, error) {
 // (heap.Insert) one by one. All the rows are therefore validated before the
 // first one is written: a statement that fails because of its third row
 // inserts nothing. Affected is the number of rows inserted.
-func (e *Executor) execInsert(s *ast.InsertStmt) (*Result, error) {
+func (e *Executor) execInsert(tx heap.Logger, s *ast.InsertStmt) (*Result, error) {
 	table, err := e.cat.GetTable(s.Table)
 	if err != nil {
 		return nil, err
@@ -123,7 +174,7 @@ func (e *Executor) execInsert(s *ast.InsertStmt) (*Result, error) {
 	// Second loop: write the rows.
 	res := &Result{}
 	for _, buf := range encoded {
-		if _, err := table.Heap().Insert(nil, buf); err != nil {
+		if _, err := table.Heap().Insert(tx, buf); err != nil {
 			return nil, err
 		}
 		res.Affected++
@@ -218,7 +269,7 @@ func (e *Executor) execSelect(s *ast.SelectStmt) (*Result, error) {
 // Without a WHERE every row is deleted. Affected is the number of rows deleted;
 // a condition that matches nothing is not an error (Affected 0). A row whose
 // condition is NULL is not deleted, as in a SELECT.
-func (e *Executor) execDelete(s *ast.DeleteStmt) (*Result, error) {
+func (e *Executor) execDelete(tx heap.Logger, s *ast.DeleteStmt) (*Result, error) {
 	res := &Result{}
 	table, err := e.cat.GetTable(s.Table)
 	if err != nil {
@@ -229,7 +280,7 @@ func (e *Executor) execDelete(s *ast.DeleteStmt) (*Result, error) {
 		return nil, err
 	}
 	for _, rid := range rids {
-		if err := table.Heap().Delete(nil, rid); err != nil {
+		if err := table.Heap().Delete(tx, rid); err != nil {
 			return nil, err
 		}
 		res.Affected++
@@ -299,7 +350,7 @@ func matchingRIDs(table *catalog.Table, where ast.Expr) ([]heap.RID, error) {
 // error (Affected 0); a row whose condition is NULL is not updated. The new
 // versions are written at the end of the table, so a later SELECT may return
 // the updated rows in another order.
-func (e *Executor) execUpdate(s *ast.UpdateStmt) (*Result, error) {
+func (e *Executor) execUpdate(tx heap.Logger, s *ast.UpdateStmt) (*Result, error) {
 	table, err := e.cat.GetTable(s.Table)
 	if err != nil {
 		return nil, err
@@ -336,11 +387,11 @@ func (e *Executor) execUpdate(s *ast.UpdateStmt) (*Result, error) {
 	}
 	for k, rid := range rids { // phase 2 : écrire
 		// d'abord le nouveau...
-		if _, err := h.Insert(nil, newTuples[k]); err != nil {
+		if _, err := h.Insert(tx, newTuples[k]); err != nil {
 			return nil, err
 		}
 		// ...puis l'ancien
-		if err := h.Delete(nil, rid); err != nil {
+		if err := h.Delete(tx, rid); err != nil {
 			return nil, err
 		}
 	}

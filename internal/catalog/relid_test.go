@@ -13,7 +13,7 @@ func TestTableIDs(t *testing.T) {
 	c := newCatalog(t)
 	seen := map[uint32]string{}
 	for _, name := range []string{"users", "orders", "items", "logs"} {
-		tbl, err := c.CreateTable(name, usersCols)
+		tbl, err := c.CreateTable(nil, name, usersCols)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,18 +44,18 @@ func TestTableIDs(t *testing.T) {
 // does not get the ID of the dropped one (the log would confuse them).
 func TestTableIDNotReusedAfterDrop(t *testing.T) {
 	c := newCatalog(t)
-	a, err := c.CreateTable("a", usersCols)
+	a, err := c.CreateTable(nil, "a", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := c.CreateTable("b", usersCols)
+	b, err := c.CreateTable(nil, "b", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.DropTable("b"); err != nil {
+	if err := c.DropTable(nil, "b"); err != nil {
 		t.Fatal(err)
 	}
-	d, err := c.CreateTable("d", usersCols)
+	d, err := c.CreateTable(nil, "d", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestTableIDNotReusedAfterDrop(t *testing.T) {
 		t.Errorf("IDs: a = %d, dropped b = %d, new d = %d: d must be new", a.ID, b.ID, d.ID)
 	}
 	// The same name again is a new table.
-	b2, err := c.CreateTable("b", usersCols)
+	b2, err := c.CreateTable(nil, "b", usersCols)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,13 +80,13 @@ func TestTableIDPersists(t *testing.T) {
 	defer closeDB()
 	ids := map[string]uint32{}
 	for _, name := range []string{"users", "tmp", "orders"} {
-		tbl, err := c.CreateTable(name, usersCols)
+		tbl, err := c.CreateTable(nil, name, usersCols)
 		if err != nil {
 			t.Fatal(err)
 		}
 		ids[name] = tbl.ID
 	}
-	if err := c.DropTable("tmp"); err != nil {
+	if err := c.DropTable(nil, "tmp"); err != nil {
 		t.Fatal(err)
 	}
 	delete(ids, "tmp")
@@ -103,7 +103,7 @@ func TestTableIDPersists(t *testing.T) {
 			t.Errorf("%s: ID after reopening = %d, want %d", name, got.ID, want)
 		}
 	}
-	fresh, err := c2.CreateTable("fresh", []Column{{Name: "x", Type: types.Int}})
+	fresh, err := c2.CreateTable(nil, "fresh", []Column{{Name: "x", Type: types.Int}})
 	if err != nil {
 		t.Fatal(err)
 	}
