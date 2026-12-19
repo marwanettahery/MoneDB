@@ -19,6 +19,7 @@ import (
 
 	"github.com/marwanettahery/MoneDB/internal/catalog"
 	"github.com/marwanettahery/MoneDB/internal/executor"
+	"github.com/marwanettahery/MoneDB/internal/recovery"
 	"github.com/marwanettahery/MoneDB/internal/sql/ast"
 	"github.com/marwanettahery/MoneDB/internal/sql/parser"
 	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
@@ -70,8 +71,13 @@ type Server struct {
 // and connects it to the database:
 //
 //   - the pool writes the log before the pages (SetLog);
-//   - the transactions get ids that no record of the log has (txn.NextTxID, then
-//     txn.NewManager), so that they stay unique after a restart;
+//   - the log is replayed before anything reads a page (recovery.Recover): the
+//     pages that a crash left behind the log are brought up to date, and the
+//     catalog is opened on the result. This is also what happens after a clean
+//     stop, where it finds nothing to do;
+//   - the transactions get ids that no record of the log has (the NextTxID that
+//     the recovery found, then txn.NewManager), so that they stay unique after a
+//     restart;
 //   - the executor runs every statement in a transaction (executor.New with the
 //     manager).
 func New(cfg Config, logger *slog.Logger) (*Server, error) {
@@ -86,19 +92,26 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 	}
 	pool := buffer.New(dm, poolSize)
 	pool.SetLog(l)
+	// The pages are repaired from the log before anything reads them.
+	stats, err := recovery.Recover(l, pool)
+	if err != nil {
+		_ = dm.Close() // the file is open: do not leak it
+		_ = l.Close()
+		return nil, fmt.Errorf("recovery: %w", err)
+	}
+	logger.Info("recovery done",
+		"records", stats.Records,
+		"redone", stats.Redone,
+		"skipped", stats.Skipped,
+		"committed", stats.Committed,
+		"losers", stats.Losers)
 	cat, err := catalog.Open(pool)
 	if err != nil {
 		_ = dm.Close() // the file is open: do not leak it
 		_ = l.Close()
 		return nil, err
 	}
-	next, err := txn.NextTxID(l)
-	if err != nil {
-		_ = dm.Close() // the file is open: do not leak it
-		_ = l.Close()
-		return nil, err
-	}
-	txnManager := txn.NewManager(l, next)
+	txnManager := txn.NewManager(l, stats.NextTxID)
 	return &Server{
 		cfg:    cfg,
 		logger: logger,

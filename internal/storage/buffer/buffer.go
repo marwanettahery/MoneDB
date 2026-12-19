@@ -131,6 +131,53 @@ func (p *Pool) NewPage() (*page.Page, error) {
 	return p.fetchPage(pageHeader.ID)
 }
 
+// RecoverPage returns page id pinned, for recovery to apply a record of the log
+// to it: the caller must call Unpin. It differs from FetchPage in what it
+// accepts, because after a crash the file can be behind the log. Allocating a
+// page is not logged, nor is it flushed with the log, so a page that a record
+// designates may not be in the file at all, or may be a hole of zeros.
+//
+//   - A page that the file does not have yet is created: the file grows with empty
+//     pages (page.New, each with its own ID) up to and including id.
+//   - A blank page (every byte zero, a hole in the file) is formatted as an empty
+//     page, and marked dirty so that this reaches the disk.
+//   - Any other page is returned as it is, from the cache or from the disk.
+//
+// It returns an error for page.InvalidID, which is not a page.
+func (p *Pool) RecoverPage(id page.ID) (*page.Page, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if id == page.InvalidID {
+		return nil, fmt.Errorf("buffer: invalid page id")
+	}
+	for p.disk.NumPages() <= id {
+		if _, err := p.disk.Allocate(); err != nil {
+			return nil, err
+		}
+	}
+	pg, err := p.fetchPage(id)
+	if err != nil {
+		return nil, err
+	}
+	if isBlank(pg) {
+		*pg = *page.New(id)
+		p.frames[p.pageTable[id]].dirty = true
+	}
+	return pg, nil
+
+}
+
+// isBlank reports whether every byte of the page is zero, which is a hole in
+// the file: a page that was allocated but never written.
+func isBlank(pg *page.Page) bool {
+	for _, b := range pg.Data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // NumPages returns the number of pages in the underlying file. A new database
 // file has none.
 func (p *Pool) NumPages() page.ID {
