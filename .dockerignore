@@ -1,0 +1,9 @@
+.git
+.github
+bin
+data
+cmd/monedb/data
+docs
+coverage.out
+coverage.html
+*.md

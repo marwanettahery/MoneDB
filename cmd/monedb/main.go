@@ -1,4 +1,11 @@
 // Command monedb starts the MoneDB database server.
+//
+// Every flag has an environment variable, which gives the default of the flag
+// (the flag wins when both are set). It is how a container is configured:
+//
+//	-addr         MONEDB_ADDR          TCP address of the database
+//	-data         MONEDB_DATA_DIR      directory of the database files
+//	-health-addr  MONEDB_HEALTH_ADDR   HTTP address of /healthz and /readyz (empty: no probes)
 package main
 
 import (
@@ -6,16 +13,28 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/marwanettahery/MoneDB/internal/health"
 	"github.com/marwanettahery/MoneDB/internal/server"
 )
 
+// envOr returns the environment variable key, or def when it is empty or unset.
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
 func main() {
-	addr := flag.String("addr", "127.0.0.1:5433", "TCP address to listen on")
-	dataDir := flag.String("data", "./data", "directory where database files are stored")
+	addr := flag.String("addr", envOr("MONEDB_ADDR", "127.0.0.1:5433"), "TCP address to listen on")
+	dataDir := flag.String("data", envOr("MONEDB_DATA_DIR", "./data"), "directory where database files are stored")
+	healthAddr := flag.String("health-addr", envOr("MONEDB_HEALTH_ADDR", ""),
+		"HTTP address of the /healthz and /readyz probes (empty: disabled)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -28,12 +47,36 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The probes start before the database is opened: during the recovery,
+	// /healthz answers (the process is alive) and /readyz says 503.
+	probe := &health.Probe{}
+	if *healthAddr != "" {
+		var lc net.ListenConfig
+		ln, err := lc.Listen(ctx, "tcp", *healthAddr)
+		if err != nil {
+			logger.Error("cannot listen for the probes", "addr", *healthAddr, "err", err)
+			stop()
+			os.Exit(1) //nolint:gocritic // stop() is called explicitly above
+		}
+		logger.Info("probes listening", "addr", ln.Addr().String())
+		go func() {
+			if err := health.Serve(ctx, ln, probe.Handler()); err != nil {
+				logger.Error("probes stopped with error", "err", err)
+			}
+		}()
+	}
+
 	srv, err := server.New(server.Config{Addr: *addr, DataDir: *dataDir}, logger)
 	if err != nil {
 		logger.Error("cannot open the database", "dir", *dataDir, "err", err)
 		stop()
 		os.Exit(1) //nolint:gocritic // stop() is called explicitly above
 	}
+
+	// Ready from here; not ready again as soon as the shutdown starts, so that
+	// no new client is sent while the database is being closed.
+	probe.SetReady(true)
+	context.AfterFunc(ctx, func() { probe.SetReady(false) })
 
 	serveErr := srv.ListenAndServe(ctx)
 	// Close flushes the buffer pool: without it, the last writes are lost.
