@@ -140,8 +140,9 @@ func (t *Tx) Commit() error {
 // nothing writes nothing. It returns ErrTxDone when the transaction is already
 // committed or aborted.
 //
-// Abort does not undo the changes of the transaction: that comes with recovery,
-// which will call it once the changes are undone.
+// Abort does not undo the changes of the transaction. Recovery does, at the next
+// start, for every transaction without a Commit record: it is a transaction that
+// aborted as much as one that was running at the crash.
 func (t *Tx) Abort() error {
 	if t.done {
 		return ErrTxDone

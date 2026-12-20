@@ -173,9 +173,10 @@ func TestRedoSkipsWhatThePageHas(t *testing.T) {
 	e := newEnv(t)
 	a := e.append(1, wal.InvalidLSN, ins(1, 0, 0, "alice"))
 	b := e.append(1, a, ins(1, 0, 1, "bob"))
-	e.append(1, b, del(1, 0, 0, "alice"))
+	c := e.append(1, b, del(1, 0, 0, "alice"))
+	e.append(1, c, wal.Commit{})
 	first := e.recover()
-	wantStats(t, first, Stats{Records: 3, Redone: 3, Losers: 1, NextTxID: 2})
+	wantStats(t, first, Stats{Records: 4, Redone: 3, Committed: 1, NextTxID: 2})
 	before, _ := e.pool.FetchPage(0)
 	snapshot := append([]byte(nil), before.Data[:]...)
 	_ = e.pool.Unpin(0, false)
@@ -184,7 +185,7 @@ func TestRedoSkipsWhatThePageHas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantStats(t, second, Stats{Records: 3, Skipped: 3, Losers: 1, NextTxID: 2})
+	wantStats(t, second, Stats{Records: 4, Skipped: 3, Committed: 1, NextTxID: 2})
 	after, _ := e.pool.FetchPage(0)
 	if !bytes.Equal(snapshot, after.Data[:]) {
 		t.Error("the second recovery changed the page")
@@ -304,6 +305,7 @@ func TestLinkPageCreatesTheNextPageEvenWhenTheLinkIsOnTheDisk(t *testing.T) {
 	e := newEnv(t)
 	a := e.append(1, wal.InvalidLSN, ins(7, 0, 0, "first"))
 	b := e.append(1, a, wal.LinkPage{RelID: 7, Page: 0, Next: 1})
+	e.append(1, b, wal.Commit{})
 	e.flush()
 	pg, err := e.dm.Allocate()
 	if err != nil {
@@ -327,7 +329,7 @@ func TestLinkPageCreatesTheNextPageEvenWhenTheLinkIsOnTheDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantStats(t, st, Stats{Records: 2, Skipped: 2, Losers: 1, NextTxID: 2})
+	wantStats(t, st, Stats{Records: 3, Skipped: 2, Committed: 1, NextTxID: 2})
 	if e.dm.NumPages() != 2 {
 		t.Fatalf("NumPages = %d, want 2: page 1 is missing", e.dm.NumPages())
 	}
@@ -371,14 +373,21 @@ func TestRecordsThatChangeNoPage(t *testing.T) {
 }
 
 // TestRedoRepeatsTheHistoryOfLosersToo : the changes of a transaction that did not
-// commit are redone like the others. Undoing them is the job of the next step.
+// commit are redone like the others (redo alone, without the undo that follows
+// it in Recover, tested in undo_test.go).
 func TestRedoRepeatsTheHistoryOfLosersToo(t *testing.T) {
 	e := newEnv(t)
 	a := e.append(1, wal.InvalidLSN, ins(1, 0, 0, "committed"))
 	e.append(1, a, wal.Commit{})
 	e.append(2, wal.InvalidLSN, ins(1, 0, 1, "running at the crash"))
-	st := e.recover()
-	wantStats(t, st, Stats{Records: 3, Redone: 2, Committed: 1, Losers: 1, NextTxID: 3})
+	e.flush()
+	redone, skipped, err := redo(e.log, e.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if redone != 2 || skipped != 0 {
+		t.Errorf("redone, skipped = %d, %d, want 2, 0", redone, skipped)
+	}
 	got, _ := e.tuples(0)
 	wantTuples(t, got, map[uint16]string{0: "committed", 1: "running at the crash"})
 }
@@ -397,7 +406,7 @@ func TestStatsCountTheTransactions(t *testing.T) {
 	f := e.append(4, wal.InvalidLSN, ins(1, 0, 4, "e"))
 	e.append(4, f, wal.Commit{})
 	st := e.recover()
-	wantStats(t, st, Stats{Records: 8, Redone: 5, Committed: 2, Losers: 2, NextTxID: 5})
+	wantStats(t, st, Stats{Records: 8, Redone: 5, Undone: 2, Committed: 2, Losers: 2, NextTxID: 5})
 }
 
 // TestNextTxIDIsAfterTheLargest : the largest TxID of the log counts, wherever it

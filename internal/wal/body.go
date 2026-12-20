@@ -32,11 +32,19 @@ const (
 	TypeDropTable Type = 6
 	// TypeLinkPage: a page was added to the heap file of a table.
 	TypeLinkPage Type = 7
+	// TypeUndoInsert: an Insert was undone (a compensation record).
+	TypeUndoInsert Type = 8
+	// TypeUndoDelete: a Delete was undone (a compensation record).
+	TypeUndoDelete Type = 9
 )
 
 // tupleBodyHeaderSize is the size of what comes before the tuple in the body of
 // an Insert or a Delete: RelID (4) + Page (4) + Slot (2).
 const tupleBodyHeaderSize = 10
+
+// undoBodyHeaderSize is the size of what comes before the tuple in the body of
+// an UndoInsert or an UndoDelete: RelID (4) + Page (4) + Slot (2) + UndoNext (8).
+const undoBodyHeaderSize = 18
 
 // Body is the content of a record, of one of the types above.
 type Body interface {
@@ -130,6 +138,43 @@ type LinkPage struct {
 	Next  uint32
 }
 
+// UndoInsert is a compensation record (CLR): it says that the Insert at (Page,
+// Slot) of the table RelID was undone, which removed Tuple from that slot. It is
+// written by recovery when it rolls back a transaction, under the TxID of that
+// transaction, and it is redone like any change of a page: if the server crashes
+// during the undo, the next recovery repeats it and does not undo again what was
+// undone.
+//
+// UndoNext is the PrevLSN of the record that was undone: the next record of the
+// transaction to undo, or InvalidLSN when the transaction is rolled back. A
+// compensation record is never undone itself, the undo jumps over it.
+//
+// Layout of the Data (the tuple takes the rest of it):
+//
+//	0       4     RelID
+//	4       4     Page
+//	8       2     Slot
+//	10      8     UndoNext
+//	18      n     Tuple
+type UndoInsert struct {
+	RelID    uint32
+	Page     uint32
+	Slot     uint16
+	UndoNext LSN
+	Tuple    []byte
+}
+
+// UndoDelete is a compensation record (CLR): it says that the Delete at (Page,
+// Slot) of the table RelID was undone, which put Tuple back in that slot. The
+// layout and UndoNext are those of UndoInsert.
+type UndoDelete struct {
+	RelID    uint32
+	Page     uint32
+	Slot     uint16
+	UndoNext LSN
+	Tuple    []byte
+}
+
 // Type implements Body.
 func (Insert) Type() Type { return TypeInsert }
 
@@ -151,6 +196,12 @@ func (DropTable) Type() Type { return TypeDropTable }
 // Type implements Body.
 func (LinkPage) Type() Type { return TypeLinkPage }
 
+// Type implements Body.
+func (UndoInsert) Type() Type { return TypeUndoInsert }
+
+// Type implements Body.
+func (UndoDelete) Type() Type { return TypeUndoDelete }
+
 // Encode implements Body.
 func (r Insert) Encode() []byte {
 	return encodeTuple(r.RelID, r.Page, r.Slot, r.Tuple)
@@ -168,6 +219,20 @@ func encodeTuple(relID, page uint32, slot uint16, tuple []byte) []byte {
 	buffer = binary.LittleEndian.AppendUint32(buffer, relID)
 	buffer = binary.LittleEndian.AppendUint32(buffer, page)
 	buffer = binary.LittleEndian.AppendUint16(buffer, slot)
+	buffer = append(buffer, tuple...)
+	return buffer
+}
+
+// encodeUndo is the layout shared by UndoInsert and UndoDelete: RelID, Page,
+// Slot, UndoNext, then the tuple. UndoNext is always written, even when it is
+// InvalidLSN (the transaction is rolled back): the length of the header must not
+// depend on the value. It returns a new slice.
+func encodeUndo(relID, page uint32, slot uint16, undoNext LSN, tuple []byte) []byte {
+	var buffer []byte
+	buffer = binary.LittleEndian.AppendUint32(buffer, relID)
+	buffer = binary.LittleEndian.AppendUint32(buffer, page)
+	buffer = binary.LittleEndian.AppendUint16(buffer, slot)
+	buffer = binary.LittleEndian.AppendUint64(buffer, uint64(undoNext))
 	buffer = append(buffer, tuple...)
 	return buffer
 }
@@ -209,8 +274,8 @@ func NewRecord(txID uint64, prev LSN, b Body) Record {
 }
 
 // DecodeBody is the inverse of NewRecord: it returns the body held by r, chosen
-// by r.Type. The result is one of Insert, Delete, Commit, Abort, CreateTable or
-// DropTable (values, not pointers).
+// by r.Type. The result is one of Insert, Delete, Commit, Abort, CreateTable,
+// DropTable, LinkPage, UndoInsert or UndoDelete (values, not pointers).
 //
 // It returns ErrUnknownType when r.Type is not one of the types of this package,
 // and ErrBadBody when r.Data is not exactly the encoding of a body of that type:
@@ -259,6 +324,18 @@ func DecodeBody(r Record) (Body, error) {
 			return nil, ErrBadBody
 		}
 		return Abort{}, nil
+	case TypeUndoInsert:
+		undo, err := decodeUndoInsert(r.Data)
+		if err != nil {
+			return nil, err
+		}
+		return undo, nil
+	case TypeUndoDelete:
+		undo, err := decodeUndoDelete(r.Data)
+		if err != nil {
+			return nil, err
+		}
+		return undo, nil
 	default:
 		return nil, ErrUnknownType
 	}
@@ -356,4 +433,40 @@ func decodeLinkPage(b []byte) (LinkPage, error) {
 		Page:  binary.LittleEndian.Uint32(b[4:8]),
 		Next:  binary.LittleEndian.Uint32(b[8:12]),
 	}, nil
+}
+
+// Encode implements Body.
+func (r UndoInsert) Encode() []byte {
+	return encodeUndo(r.RelID, r.Page, r.Slot, r.UndoNext, r.Tuple)
+}
+
+// Encode implements Body.
+func (r UndoDelete) Encode() []byte {
+	return encodeUndo(r.RelID, r.Page, r.Slot, r.UndoNext, r.Tuple)
+}
+
+// decodeUndoInsert is the inverse of UndoInsert.Encode.
+func decodeUndoInsert(b []byte) (UndoInsert, error) {
+	if len(b) < undoBodyHeaderSize {
+		return UndoInsert{}, ErrBadBody
+	}
+	relID := binary.LittleEndian.Uint32(b[0:4])
+	page := binary.LittleEndian.Uint32(b[4:8])
+	slot := binary.LittleEndian.Uint16(b[8:10])
+	undoNext := LSN(binary.LittleEndian.Uint64(b[10:18]))
+	tuple := append([]byte{}, b[undoBodyHeaderSize:]...)
+	return UndoInsert{RelID: relID, Page: page, Slot: slot, UndoNext: undoNext, Tuple: tuple}, nil
+}
+
+// decodeUndoDelete is the inverse of UndoDelete.Encode.
+func decodeUndoDelete(b []byte) (UndoDelete, error) {
+	if len(b) < undoBodyHeaderSize {
+		return UndoDelete{}, ErrBadBody
+	}
+	relID := binary.LittleEndian.Uint32(b[0:4])
+	page := binary.LittleEndian.Uint32(b[4:8])
+	slot := binary.LittleEndian.Uint16(b[8:10])
+	undoNext := LSN(binary.LittleEndian.Uint64(b[10:18]))
+	tuple := append([]byte{}, b[undoBodyHeaderSize:]...)
+	return UndoDelete{RelID: relID, Page: page, Slot: slot, UndoNext: undoNext, Tuple: tuple}, nil
 }

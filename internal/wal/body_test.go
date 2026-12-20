@@ -39,6 +39,12 @@ func sameBody(a, b Body) bool {
 	case LinkPage:
 		y, ok := b.(LinkPage)
 		return ok && x == y
+	case UndoInsert:
+		y, ok := b.(UndoInsert)
+		return ok && x.RelID == y.RelID && x.Page == y.Page && x.Slot == y.Slot && x.UndoNext == y.UndoNext && bytes.Equal(x.Tuple, y.Tuple)
+	case UndoDelete:
+		y, ok := b.(UndoDelete)
+		return ok && x.RelID == y.RelID && x.Page == y.Page && x.Slot == y.Slot && x.UndoNext == y.UndoNext && bytes.Equal(x.Tuple, y.Tuple)
 	}
 	return false
 }
@@ -63,6 +69,15 @@ func sampleBodies() map[string]Body {
 		"create table many":   manyColumns(500),
 		"link page":           LinkPage{RelID: 3, Page: 11, Next: 12},
 		"link page max":       LinkPage{RelID: 1<<32 - 1, Page: 1<<32 - 1, Next: 1<<32 - 2},
+		"undo insert":         UndoInsert{RelID: 1, Page: 2, Slot: 3, UndoNext: 4096, Tuple: []byte("alice")},
+		"undo insert, last":   UndoInsert{RelID: 1, Page: 2, Slot: 3, UndoNext: InvalidLSN, Tuple: []byte("alice")},
+		"undo insert max":     UndoInsert{RelID: 1<<32 - 1, Page: 1<<32 - 1, Slot: 1<<16 - 1, UndoNext: 1<<64 - 1, Tuple: []byte{0, 255, 0}},
+		"undo insert empty":   UndoInsert{RelID: 1, Page: 2, Slot: 3, UndoNext: 8, Tuple: []byte{}},
+		"undo insert big":     UndoInsert{RelID: 7, Page: 9, Slot: 1, UndoNext: 8, Tuple: bytes.Repeat([]byte("x"), MaxDataSize-undoBodyHeaderSize)},
+		"undo delete":         UndoDelete{RelID: 1, Page: 2, Slot: 3, UndoNext: 4096, Tuple: []byte("old row")},
+		"undo delete, last":   UndoDelete{RelID: 1, Page: 2, Slot: 3, UndoNext: InvalidLSN, Tuple: []byte("old row")},
+		"undo delete max":     UndoDelete{RelID: 1<<32 - 1, Page: 1<<32 - 1, Slot: 1<<16 - 1, UndoNext: 1<<64 - 1, Tuple: []byte{255}},
+		"undo delete empty":   UndoDelete{RelID: 4, Page: 5, Slot: 6, UndoNext: 8, Tuple: []byte{}},
 	}
 }
 
@@ -87,6 +102,8 @@ func TestBodyTypes(t *testing.T) {
 		{CreateTable{}, 5},
 		{DropTable{}, 6},
 		{LinkPage{}, 7},
+		{UndoInsert{}, 8},
+		{UndoDelete{}, 9},
 	}
 	for _, tc := range tests {
 		if got := tc.body.Type(); got != tc.want {
@@ -108,6 +125,24 @@ func TestEncodeTupleLayout(t *testing.T) {
 	}
 	if got := (Delete{RelID: 0x01020304, Page: 0x0A0B0C0D, Slot: 0x0506, Tuple: []byte("abc")}).Encode(); !bytes.Equal(got, want) {
 		t.Errorf("Delete.Encode() = % x, want % x", got, want)
+	}
+}
+
+// TestEncodeUndoLayout : the exact bytes of an UndoInsert and of an UndoDelete:
+// the same as an Insert, with the UndoNext between the slot and the tuple.
+func TestEncodeUndoLayout(t *testing.T) {
+	want := []byte{
+		0x04, 0x03, 0x02, 0x01, // RelID 0x01020304
+		0x0D, 0x0C, 0x0B, 0x0A, // Page 0x0A0B0C0D
+		0x06, 0x05, // Slot 0x0506
+		0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // UndoNext 0x1122334455667788
+		'a', 'b', 'c', // Tuple
+	}
+	if got := (UndoInsert{RelID: 0x01020304, Page: 0x0A0B0C0D, Slot: 0x0506, UndoNext: 0x1122334455667788, Tuple: []byte("abc")}).Encode(); !bytes.Equal(got, want) {
+		t.Errorf("UndoInsert.Encode() = % x, want % x", got, want)
+	}
+	if got := (UndoDelete{RelID: 0x01020304, Page: 0x0A0B0C0D, Slot: 0x0506, UndoNext: 0x1122334455667788, Tuple: []byte("abc")}).Encode(); !bytes.Equal(got, want) {
+		t.Errorf("UndoDelete.Encode() = % x, want % x", got, want)
 	}
 }
 
@@ -236,6 +271,11 @@ func TestDecodeBodyMalformed(t *testing.T) {
 		"link page, 11 bytes":       {TypeLinkPage, make([]byte, 11)},
 		"link page, 13 bytes":       {TypeLinkPage, make([]byte, 13)},
 		"link page, empty":          {TypeLinkPage, nil},
+		"undo insert, 17 bytes":     {TypeUndoInsert, make([]byte, 17)},
+		"undo insert, empty":        {TypeUndoInsert, nil},
+		"undo insert, an Insert":    {TypeUndoInsert, Insert{RelID: 1, Page: 2, Slot: 3, Tuple: []byte("abc")}.Encode()}, // 13 bytes: no UndoNext
+		"undo delete, 17 bytes":     {TypeUndoDelete, make([]byte, 17)},
+		"undo delete, empty":        {TypeUndoDelete, nil},
 		"create table, a byte left": {TypeCreateTable, append(append([]byte{}, create...), 0)},
 		"create table, 65535 columns announced": {TypeCreateTable, []byte{
 			1, 0, 0, 0, 2, 0, 0, 0, 0, 0, // RelID, FirstPage, empty name
@@ -256,7 +296,7 @@ func TestDecodeBodyMalformed(t *testing.T) {
 
 // TestDecodeBodyUnknownType : a type that is not one of ours.
 func TestDecodeBodyUnknownType(t *testing.T) {
-	for _, typ := range []Type{0, 8, 100, 255} {
+	for _, typ := range []Type{0, 10, 100, 255} {
 		if _, err := DecodeBody(Record{Type: typ, Data: []byte{1, 2, 3, 4}}); !errors.Is(err, ErrUnknownType) {
 			t.Errorf("type %d: err = %v, want ErrUnknownType", typ, err)
 		}
@@ -279,7 +319,7 @@ func TestDecodeBodyAnyBytes(t *testing.T) {
 				data[j] = byte(rng.Intn(4))
 			}
 		}
-		typ := Type(1 + rng.Intn(7))
+		typ := Type(1 + rng.Intn(9))
 		body, err := DecodeBody(Record{Type: typ, Data: data})
 		if err != nil {
 			if !errors.Is(err, ErrBadBody) {
@@ -312,6 +352,8 @@ func TestBodiesThroughTheLog(t *testing.T) {
 		LinkPage{RelID: 1, Page: 5, Next: 6},
 		DropTable{RelID: 1},
 		Abort{},
+		UndoInsert{RelID: 1, Page: 5, Slot: 1, UndoNext: FirstLSN, Tuple: bytes.Repeat([]byte("b"), 600)},
+		UndoDelete{RelID: 1, Page: 5, Slot: 0, UndoNext: InvalidLSN, Tuple: []byte("alice")},
 	}
 	var prev LSN
 	for i, b := range bodies {

@@ -29,8 +29,13 @@ type Stats struct {
 	// Committed is the number of transactions with a Commit record.
 	Committed int
 	// Losers is the number of transactions without a Commit record: the ones that
-	// were running at the crash, and the ones that aborted.
+	// were running at the crash, the ones that aborted, and the ones that an earlier
+	// recovery already rolled back.
 	Losers int
+	// Undone is the number of changes of the losers that this recovery undid: the
+	// compensation records it wrote (UndoInsert, UndoDelete). A change that an
+	// earlier recovery undid is not counted.
+	Undone int
 	// NextTxID is the id the next transaction must have so that no id of the log
 	// is reused: one more than the largest TxID of the log, or 1 for an empty log.
 	NextTxID uint64
@@ -39,14 +44,20 @@ type Stats struct {
 // Recover repairs the pages of the database after a crash, from the log, and
 // reports what it found.
 //
-// It makes three steps, in this order:
+// It makes four steps, in this order:
 //
-//  1. analysis: a pass over the log to find the transactions (analyze);
-//  2. redo: a second pass that applies to the pages what they lack (redo);
-//  3. the pages are written to disk (pool.FlushAll), so that the next start does
+//  1. analysis: a pass over the log to find the transactions and, for the losers,
+//     where their undo has to start (analyze);
+//  2. redo: a second pass that applies to the pages what they lack, the changes
+//     of the losers included (redo);
+//  3. undo: the changes of the losers are undone, newest first, each undo being
+//     written in the log as a compensation record (undo);
+//  4. the pages are written to disk (pool.FlushAll), so that the next start does
 //     not redo the same work.
 //
-// It writes nothing in the log. pool must be connected to log (SetLog), and not
+// It writes in the log only the compensation records of the undo (none when there
+// is no loser with a change left to undo, in particular on a second recovery),
+// and flushes them. pool must be connected to log (SetLog), and not
 // be used by anyone else: Recover runs before the catalog is opened. It returns
 // the first error it meets (ErrInconsistent, wal.ErrUnknownType for a record that
 // it does not know, or an error of the log or of the disk); the database must not
@@ -60,6 +71,10 @@ func Recover(log *wal.Log, pool *buffer.Pool) (Stats, error) {
 	if err != nil {
 		return Stats{}, fmt.Errorf("redo: %w", err)
 	}
+	undone, err := undo(log, pool, a.undo)
+	if err != nil {
+		return Stats{}, fmt.Errorf("undo: %w", err)
+	}
 	if err := pool.FlushAll(); err != nil {
 		return Stats{}, fmt.Errorf("flush: %w", err)
 	}
@@ -70,6 +85,7 @@ func Recover(log *wal.Log, pool *buffer.Pool) (Stats, error) {
 		Committed: a.committed,
 		Losers:    a.losers,
 		NextTxID:  a.nextTxID,
+		Undone:    undone,
 	}, nil
 }
 
@@ -79,12 +95,29 @@ type analysis struct {
 	nextTxID  uint64 // largest TxID + 1, 1 for an empty log
 	committed int    // transactions with a Commit
 	losers    int    // transactions without
+	// undo holds the losers that still have a change to undo, by TxID.
+	undo map[uint64]loser
 }
 
-// analyze reads the whole log of log, from wal.FirstLSN, and counts. A record
-// whose body is not decoded here: only its header (TxID, Type) is needed.
+// loser is a transaction without a Commit record, as the analysis saw it.
+type loser struct {
+	// last is the LSN of its last record, whatever it is: the PrevLSN of the
+	// next record that recovery writes for it.
+	last wal.LSN
+	// next is the LSN of the next record to undo: the last record that is not
+	// an Abort and that no compensation record has undone yet (a compensation
+	// record says where the undo goes on, its UndoNext). InvalidLSN when nothing
+	// is left to undo.
+	next wal.LSN
+}
+
+// analyze reads the whole log of log, from wal.FirstLSN, and counts. It finds the
+// transactions without a Commit and, for each one, the record where its undo
+// starts (see loser). Only the compensation records have their body decoded, for
+// their UndoNext: for any other record the header (TxID, Type) is enough.
 func analyze(log *wal.Log) (analysis, error) {
 	a := analysis{}
+	a.undo = make(map[uint64]loser)
 	seenTxIDsWithoutCommit := make(map[uint64]bool)
 	r, err := log.NewReader(wal.FirstLSN)
 	if err != nil {
@@ -98,6 +131,35 @@ func analyze(log *wal.Log) (analysis, error) {
 		if record.Type == wal.TypeCommit {
 			a.committed++
 			delete(seenTxIDsWithoutCommit, record.TxID)
+			delete(a.undo, record.TxID)
+		} else {
+			l, ok := a.undo[record.TxID]
+			if !ok {
+				l = loser{}
+			}
+			l.last = record.LSN
+			if record.Type != wal.TypeAbort { // an Abort is not a change to undo
+				l.next = record.LSN
+			}
+			a.undo[record.TxID] = l
+		}
+		if record.Type == wal.TypeUndoInsert || record.Type == wal.TypeUndoDelete {
+			decodedRecord, err := wal.DecodeBody(record)
+			if err != nil {
+				return a, fmt.Errorf("record at LSN %d: %w", record.LSN, err)
+			}
+			switch b := decodedRecord.(type) {
+			case wal.UndoInsert:
+				l := a.undo[record.TxID]
+				l.next = b.UndoNext
+				a.undo[record.TxID] = l
+			case wal.UndoDelete:
+				l := a.undo[record.TxID]
+				l.next = b.UndoNext
+				a.undo[record.TxID] = l
+			default:
+				return a, fmt.Errorf("unexpected record type %v for undo record at LSN %d", record.Type, record.LSN)
+			}
 		}
 		if record.TxID >= a.nextTxID {
 			a.nextTxID = record.TxID + 1
@@ -109,6 +171,13 @@ func analyze(log *wal.Log) (analysis, error) {
 		return a, err
 	}
 	a.losers = len(seenTxIDsWithoutCommit)
+	// A loser with nothing left to undo (an earlier recovery rolled it back) is
+	// still a loser, but the undo has nothing to do for it.
+	for txID, l := range a.undo {
+		if l.next == wal.InvalidLSN {
+			delete(a.undo, txID)
+		}
+	}
 	return a, nil
 
 }
@@ -132,6 +201,10 @@ func redo(log *wal.Log, pool *buffer.Pool) (redone, skipped int, err error) {
 		}
 		var applied bool
 		switch b := body.(type) {
+		case wal.UndoInsert:
+			applied, err = redoUndoInsert(pool, record.LSN, b)
+		case wal.UndoDelete:
+			applied, err = redoUndoDelete(pool, record.LSN, b)
 		case wal.Insert:
 			applied, err = redoInsert(pool, record.LSN, b)
 		case wal.Delete:
@@ -262,4 +335,181 @@ func redoCreateTable(pool *buffer.Pool, b wal.CreateTable) error {
 		return err
 	}
 	return pool.Unpin(id, false)
+}
+
+// undo rolls back the losers: the changes they made that no compensation record
+// has undone yet, from the newest to the oldest, whatever the transaction (so
+// that the pages go back the way they came). For each change it appends to the
+// log a compensation record (see wal.UndoInsert), under the TxID of the loser and
+// chained to its last record, then applies the undo to the page, which takes the
+// LSN of the compensation record. When it is over the log is flushed.
+//
+// Following the chain of a loser (PrevLSN) from loser.next:
+//   - an Insert is undone: the tuple is removed (an UndoInsert);
+//   - a Delete is undone: the tuple is put back (an UndoDelete);
+//   - the other records (LinkPage, CreateTable, DropTable, Abort) are not undone,
+//     they are jumped over: a page that was linked stays linked, a table is
+//     created or dropped by the Insert and Delete of the system heap file.
+//
+// It returns how many changes it undid. A slot that is already deleted when an
+// Insert is undone is fine. A Delete whose tuple is not the one on the page, or
+// that designates a slot the page does not have, is an ErrInconsistent.
+func undo(log *wal.Log, pool *buffer.Pool, losers map[uint64]loser) (int, error) {
+	undone := 0
+outer:
+	for true {
+		txCandidate := uint64(0)
+		lCandidate := loser{}
+		for tx, l := range losers {
+			if l.next > lCandidate.next && l.next != wal.InvalidLSN {
+				txCandidate = tx
+				lCandidate = l
+			}
+		}
+		if txCandidate == 0 || lCandidate == (loser{}) {
+			break outer // no loser has a change left to undo
+		}
+		l := lCandidate
+		tx := txCandidate
+		reader, err := log.NewReader(l.next)
+		if err != nil {
+			return 0, fmt.Errorf("read record at LSN %d: %w", l.next, err)
+		}
+		if !reader.Next() { // the record must exist, it is in the log
+			err := reader.Err()
+			_ = reader.Close()
+			if err != nil {
+				return 0, fmt.Errorf("read record at LSN %d: %w", l.next, err)
+			}
+			return 0, fmt.Errorf("read record at LSN %d: %w", l.next, ErrInconsistent)
+		}
+		record := reader.Record()
+		if err := reader.Close(); err != nil { // the record is in memory, no need to keep the reader
+			return 0, fmt.Errorf("close reader at LSN %d: %w", l.next, err)
+		}
+		if record.LSN != l.next {
+			return 0, fmt.Errorf("%w: read record at LSN %d, expected %d", ErrInconsistent, record.LSN, l.next)
+		}
+		if record.TxID != tx {
+			return 0, fmt.Errorf("%w: read record at LSN %d, expected TxID %d, got %d", ErrInconsistent, record.LSN, tx, record.TxID)
+		}
+		decodedRecord, err := wal.DecodeBody(record)
+		if err != nil {
+			return 0, fmt.Errorf("decode record at LSN %d: %w", l.next, err)
+		}
+		switch b := decodedRecord.(type) {
+		case wal.Insert:
+			clr := wal.UndoInsert{
+				RelID:    b.RelID,
+				Page:     b.Page,
+				Slot:     b.Slot,
+				UndoNext: record.PrevLSN, // the next record of the transaction to undo
+				Tuple:    b.Tuple,
+			}
+			// Check first that the page accepts the undo (nothing is changed): if it
+			// does not, no compensation record must be written in the log.
+			pageID := page.ID(b.Page)
+			p, err := pool.RecoverPage(pageID)
+			if err != nil {
+				return 0, fmt.Errorf("undo insert at LSN %d: %w", record.LSN, err)
+			}
+			h, err := p.Header()
+			if unpinErr := pool.Unpin(pageID, false); unpinErr != nil {
+				return 0, fmt.Errorf("undo insert at LSN %d: %w", record.LSN, unpinErr)
+			}
+			if err != nil {
+				return 0, fmt.Errorf("undo insert at LSN %d: %w", record.LSN, err)
+			}
+			if b.Slot >= h.NumSlots {
+				return 0, fmt.Errorf("%w: undo insert at LSN %d: slot %d of page %d, which has %d slots",
+					ErrInconsistent, record.LSN, b.Slot, b.Page, h.NumSlots)
+			}
+			// Write-ahead: the compensation record goes in the log first, the page
+			// takes its LSN.
+			clrLSN, err := log.Append(wal.NewRecord(record.TxID, l.last, clr))
+			if err != nil {
+				return 0, fmt.Errorf("append undo insert at LSN %d: %w", record.LSN, err)
+			}
+			ok, err := redoUndoInsert(pool, clrLSN, clr)
+			if err != nil {
+				return 0, fmt.Errorf("undo insert at LSN %d: %w", record.LSN, err)
+			}
+			if !ok {
+				return 0, fmt.Errorf("%w: undo insert at LSN %d: the page already has the record", ErrInconsistent, record.LSN)
+			}
+			l.last = clrLSN
+			l.next = record.PrevLSN
+			undone++
+
+		case wal.Delete:
+			clr := wal.UndoDelete{
+				RelID:    b.RelID,
+				Page:     b.Page,
+				Slot:     b.Slot,
+				UndoNext: record.PrevLSN,
+				Tuple:    b.Tuple,
+			}
+			// Check first that the page accepts the undo, on a copy of the page: if
+			// it does not, no compensation record must be written in the log.
+			pageID := page.ID(b.Page)
+			p, err := pool.RecoverPage(pageID)
+			if err != nil {
+				return 0, fmt.Errorf("undo delete at LSN %d: %w", record.LSN, err)
+			}
+			probe := *p // copied before Unpin: the frame can be reused after it
+			if err := pool.Unpin(pageID, false); err != nil {
+				return 0, fmt.Errorf("undo delete at LSN %d: %w", record.LSN, err)
+			}
+			if err := probe.Restore(b.Slot, b.Tuple); err != nil {
+				if errors.Is(err, page.ErrInvalidSlot) || errors.Is(err, page.ErrTupleMismatch) {
+					err = fmt.Errorf("%w: %w", ErrInconsistent, err)
+				}
+				return 0, fmt.Errorf("undo delete at LSN %d: %w", record.LSN, err)
+			}
+			clrLSN, err := log.Append(wal.NewRecord(record.TxID, l.last, clr))
+			if err != nil {
+				return 0, fmt.Errorf("append undo delete at LSN %d: %w", record.LSN, err)
+			}
+			ok, err := redoUndoDelete(pool, clrLSN, clr)
+			if err != nil {
+				return 0, fmt.Errorf("undo delete at LSN %d: %w", record.LSN, err)
+			}
+			if !ok {
+				return 0, fmt.Errorf("%w: undo delete at LSN %d: the page already has the record", ErrInconsistent, record.LSN)
+			}
+			l.last = clrLSN
+			l.next = record.PrevLSN
+			undone++
+		default:
+			l.next = record.PrevLSN // jump over the record, it is not a change to undo
+		}
+		losers[tx] = l
+	}
+	// The compensation records must be on disk before Recover goes on: after a
+	// crash the next recovery must find them, and not undo the same changes again.
+	if err := log.Flush(log.EndLSN()); err != nil {
+		return undone, fmt.Errorf("flush the compensation records: %w", err)
+	}
+	return undone, nil
+}
+
+// redoUndoInsert redoes an UndoInsert: the slot of the record is deleted, like a
+// Delete. It is applied only if the page does not have the record yet.
+func redoUndoInsert(pool *buffer.Pool, lsn wal.LSN, b wal.UndoInsert) (bool, error) {
+	// The page does the same as for a Delete: the slot is deleted.
+	return redoDelete(pool, lsn, wal.Delete{RelID: b.RelID, Page: b.Page, Slot: b.Slot, Tuple: b.Tuple})
+}
+
+// redoUndoDelete redoes an UndoDelete: the tuple of the record is put back in its
+// slot (page.Restore). It is applied only if the page does not have the record
+// yet; a slot that the page does not have, or that holds another tuple, is an
+// ErrInconsistent.
+func redoUndoDelete(pool *buffer.Pool, lsn wal.LSN, b wal.UndoDelete) (bool, error) {
+	return redoOnPage(pool, page.ID(b.Page), lsn, func(p *page.Page) error {
+		err := p.Restore(b.Slot, b.Tuple)
+		if errors.Is(err, page.ErrInvalidSlot) || errors.Is(err, page.ErrTupleMismatch) {
+			return fmt.Errorf("%w: undo of the delete of slot %d of page %d: %w", ErrInconsistent, b.Slot, b.Page, err)
+		}
+		return err
+	})
 }

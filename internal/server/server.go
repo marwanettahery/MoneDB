@@ -104,7 +104,8 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 		"redone", stats.Redone,
 		"skipped", stats.Skipped,
 		"committed", stats.Committed,
-		"losers", stats.Losers)
+		"losers", stats.Losers,
+		"undone", stats.Undone)
 	cat, err := catalog.Open(pool)
 	if err != nil {
 		_ = dm.Close() // the file is open: do not leak it

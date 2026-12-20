@@ -8,6 +8,7 @@
 package page
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,6 +42,9 @@ var (
 	ErrPageFull = errors.New("page: not enough free space")
 	// ErrEmptyTuple is returned when trying to insert a tuple with no bytes.
 	ErrEmptyTuple = errors.New("page: empty tuple")
+	// ErrTupleMismatch is returned by Restore when the slot does not hold the
+	// tuple it is asked to restore.
+	ErrTupleMismatch = errors.New("page: the slot does not hold this tuple")
 )
 
 // ID identifies a page inside a file.
@@ -250,5 +254,47 @@ func (page *Page) Delete(slotID uint16) error {
 		return err
 	}
 	s.Length = 0
+	return page.setSlot(slotID, s)
+}
+
+// Restore is the inverse of Delete: it makes the tuple of slotID live again. Delete
+// only sets the length of the slot to 0 and does not reclaim the space, so the
+// bytes of the tuple are still where the slot points. Restore checks that they
+// are the bytes of tuple, and gives the slot its length back. Nothing else
+// changes: the page is what it was before the Delete, byte for byte. It is what
+// the undo of a Delete does.
+//
+// A slot that is live already with this very tuple is left as it is (restoring
+// twice is the same as restoring once). It returns:
+//   - ErrInvalidSlot when the page has no such slot;
+//   - ErrEmptyTuple when tuple is empty;
+//   - ErrTupleMismatch when the slot is live with another tuple, or when the
+//     bytes where a deleted slot points are not tuple;
+//   - ErrCorrupt when the header is corrupt, or when the slot of a deleted tuple
+//     points outside of the page or into its header.
+func (page *Page) Restore(slotID uint16, tuple []byte) error {
+	if len(tuple) == 0 {
+		return ErrEmptyTuple
+	}
+	s, err := page.slot(slotID)
+	if err != nil {
+		return err
+	}
+	// A live slot holds another tuple if its length is not the one we restore.
+	if s.Length != 0 && int(s.Length) != len(tuple) {
+		return ErrTupleMismatch
+	}
+	// Where the tuple is, or was before the Delete: Delete keeps the offset.
+	start, end := int(s.Offset), int(s.Offset)+len(tuple)
+	if start < HeaderSize || end > Size {
+		return ErrCorrupt
+	}
+	if !bytes.Equal(page.Data[start:end], tuple) {
+		return ErrTupleMismatch
+	}
+	if s.Length != 0 {
+		return nil // live already with this tuple
+	}
+	s.Length = uint16(len(tuple))
 	return page.setSlot(slotID, s)
 }

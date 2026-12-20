@@ -26,7 +26,8 @@
 // started again, or run on a database that did not crash, and it does nothing
 // that was not needed.
 //
-// The records that change a page are Insert, Delete and LinkPage. A page that the
+// The records that change a page are Insert, Delete, LinkPage and the two
+// compensation records of the undo (see below). A page that the
 // file does not have, or that is a hole of zeros, is created first
 // (buffer.Pool.RecoverPage). CreateTable only makes sure that the first page of
 // the table exists; Commit, Abort and DropTable change no page (what a table
@@ -37,12 +38,38 @@
 //
 // Before redo, a pass over the log finds the transactions: which ones are
 // committed (they have a Commit record), which are not (the losers), and the
-// largest TxID, so that the server does not give an id twice.
+// largest TxID, so that the server does not give an id twice. For every loser it
+// also finds where its undo starts (see below).
+//
+// # Undo
+//
+// After redo the pages are in the state of the crash, the changes of the losers
+// included: a statement that was running is there half done. The undo pass takes
+// these changes back. A loser is a transaction without a Commit record, whether
+// it was running at the crash or has an Abort record: the abort of the engine
+// only writes that record, it undoes nothing.
+//
+// The records of a transaction are chained by their PrevLSN. The undo of a loser
+// follows that chain backwards, and undoes the Insert (it removes the tuple) and
+// the Delete (it puts the tuple back, in the same slot) that it meets. The
+// other records are jumped over: a page that was linked stays linked, and a table
+// is created or dropped by the Insert and Delete of the system heap file, which
+// are undone like the others. The losers are taken together, the newest record
+// first, so that the pages go back the way they came.
+//
+// Each undo is written in the log first, as a compensation record (UndoInsert,
+// UndoDelete: package wal), under the TxID of the loser, then applied to the page,
+// which takes its LSN. A compensation record says where the undo of the
+// transaction goes on (UndoNext, the PrevLSN of the record that was undone) and is
+// never undone itself. This is what makes recovery repeatable: if the server dies
+// during the undo, the next recovery repeats the compensation records like any
+// change of a page, then finds in the log, for each loser, where it stopped, and
+// does the rest. A change is never undone twice, and a transaction that is rolled
+// back completely has nothing left to undo: a second recovery writes nothing.
 //
 // # What is not done yet
 //
-// The changes of the losers are redone with the others, and not undone: the
-// atomicity of a statement that was running at the crash comes with the undo
-// pass (rollback with compensation records), which is the next step. The log is
+// The rollback of a statement that fails while the server runs (the Abort of the
+// engine) still undoes nothing: it is undone at the next start only. The log is
 // read from its beginning every time: a checkpoint that bounds it comes later.
 package recovery
