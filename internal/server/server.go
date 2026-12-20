@@ -53,6 +53,7 @@ type Server struct {
 	disk *disk.Manager
 	pool *buffer.Pool
 	log  *wal.Log
+	txns *txn.Manager
 	exec *executor.Executor
 
 	// mu serializes the statements: the heap files are not safe for
@@ -119,8 +120,24 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 		disk:   dm,
 		pool:   pool,
 		log:    l,
+		txns:   txnManager,
 		exec:   executor.New(cat, txnManager),
 	}, nil
+}
+
+// Checkpoint takes a checkpoint of the database (recovery.Checkpoint): the next
+// start reads the log from there, and not from its beginning. It waits for the
+// statement that runs, if any, and holds the lock of the statements while it
+// works, so that no statement changes a page or writes in the log in the
+// meantime. The statements that arrive wait for it.
+//
+// It returns the error of the checkpoint. The database is the same after an
+// error: nothing is lost, the previous checkpoint (if any) is still the last.
+func (s *Server) Checkpoint() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := recovery.Checkpoint(s.log, s.pool, s.txns)
+	return err
 }
 
 // Close makes the database durable and releases it: it writes every dirty page

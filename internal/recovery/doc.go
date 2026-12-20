@@ -67,9 +67,39 @@
 // does the rest. A change is never undone twice, and a transaction that is rolled
 // back completely has nothing left to undo: a second recovery writes nothing.
 //
+// # Checkpoint
+//
+// Reading the whole log at every start takes longer and longer. A checkpoint
+// (Checkpoint) bounds it. It must be taken when no statement runs (the server
+// holds the lock of the statements): it notes the end of the log (the RedoLSN),
+// the next TxID and the transactions that have no Commit (txn.Manager.Unfinished:
+// the running ones, and the aborted ones, because an Abort undoes nothing), then
+// writes every dirty page to disk (pool.FlushAll). Every change of the log before
+// the RedoLSN is then in the data file. It writes a Checkpoint record in the log
+// (under the TxID 0, flushed), then the LSN of that record in the control file
+// (wal.WriteControl), last: a crash before that leaves the previous checkpoint
+// valid, and the control file never points at a record that is not in the log.
+//
+// Recover asks the control file where the last checkpoint is (wal.ReadControl). No
+// file means no checkpoint: the log is read from its first record, as before. With
+// a checkpoint, the analysis and the redo start at its RedoLSN, and the analysis
+// begins with what the record says: the next TxID, and the transactions that had no
+// Commit, for which the undo starts at their last record. The undo then follows the
+// PrevLSN of a transaction as far back as it must, even before the RedoLSN: this is
+// why the segments before can only be removed when no unfinished transaction needs
+// them (a later change).
+//
+// Stats counts what recovery read: Records, Committed and Losers are about the
+// records from the RedoLSN on, plus the transactions that the checkpoint carried.
+// The Checkpoint record itself belongs to no transaction (TxID 0): it is never a
+// loser. A control file that is invalid (wal.ErrCorrupt), or that does not point at
+// a Checkpoint record of the log (ErrInconsistent), stops recovery: it must not
+// guess, the segments before the checkpoint may be gone.
+//
 // # What is not done yet
 //
 // The rollback of a statement that fails while the server runs (the Abort of the
-// engine) still undoes nothing: it is undone at the next start only. The log is
-// read from its beginning every time: a checkpoint that bounds it comes later.
+// engine) still undoes nothing: it is undone at the next start only. Nothing takes
+// checkpoints by itself yet, and the segments that a checkpoint makes useless are
+// not removed: both come later.
 package recovery

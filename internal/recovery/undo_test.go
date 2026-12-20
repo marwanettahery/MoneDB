@@ -418,7 +418,7 @@ func TestUndoResumesAfterACrashDuringRecovery(t *testing.T) {
 			e.flush()
 			if state != "data file lost" {
 				// the redo and the flush of the interrupted recovery were done
-				if _, _, err := redo(e.log, e.pool); err != nil {
+				if _, _, err := redo(e.log, e.pool, wal.FirstLSN); err != nil {
 					t.Fatal(err)
 				}
 				if err := e.pool.FlushAll(); err != nil {

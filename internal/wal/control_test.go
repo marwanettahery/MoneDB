@@ -268,3 +268,20 @@ func TestControlNextToTheLog(t *testing.T) {
 		t.Errorf("segments = %v, want one: the control file is not a segment", names)
 	}
 }
+
+// TestLogDir : the directory that Open was given, as it was given.
+func TestLogDir(t *testing.T) {
+	dir := t.TempDir()
+	l := mustOpen(t, dir, 0)
+	if got := l.Dir(); got != dir {
+		t.Errorf("Dir() = %q, want %q", got, dir)
+	}
+	// it is the directory of the control file: what WriteControl writes there is
+	// what ReadControl finds through the log
+	if err := WriteControl(l.Dir(), FirstLSN); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadControl(dir); err != nil || got != FirstLSN {
+		t.Errorf("ReadControl = %d, %v, want %d", got, err, FirstLSN)
+	}
+}

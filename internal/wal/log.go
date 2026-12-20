@@ -360,6 +360,12 @@ func (l *Log) flushLocked(upTo LSN) error {
 	return nil
 }
 
+// Dir is the directory of the log: where the segments are, and where the control
+// file of the checkpoints is (WriteControl, ReadControl).
+func (l *Log) Dir() string {
+	return l.dir
+}
+
 // EndLSN is the LSN the next record will get: just after the last record
 // appended, flushed or not.
 func (l *Log) EndLSN() LSN {

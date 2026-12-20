@@ -6,6 +6,7 @@ import (
 
 	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
 	"github.com/marwanettahery/MoneDB/internal/storage/page"
+	"github.com/marwanettahery/MoneDB/internal/txn"
 	"github.com/marwanettahery/MoneDB/internal/wal"
 )
 
@@ -15,6 +16,95 @@ import (
 // that is newer than its log, a log that is not the one of the file), which
 // recovery does not try to repair.
 var ErrInconsistent = errors.New("recovery: the log does not match the pages")
+
+// Checkpoint takes a checkpoint (see the package documentation) and returns the
+// LSN of its record. The caller must make sure that no statement runs: the pages
+// are written while nothing changes them, and no transaction appends a record
+// between the moment the checkpoint notes the log and the moment it is written.
+//
+// In this order:
+//
+//  1. note the RedoLSN (log.EndLSN), the next TxID (txns.NextTxID) and the
+//     unfinished transactions (txns.Unfinished);
+//  2. write every dirty page to disk (pool.FlushAll);
+//  3. append the Checkpoint record, under the TxID 0, and flush the log;
+//  4. write its LSN in the control file of the log (wal.WriteControl, in log.Dir()).
+//
+// If a step fails, the error is returned and the next steps are not done: the
+// control file keeps pointing at the previous checkpoint, if there is one. A
+// Checkpoint record that was appended is harmless: nothing points at it.
+func Checkpoint(log *wal.Log, pool *buffer.Pool, txns *txn.Manager) (wal.LSN, error) {
+	checkpoint := wal.Checkpoint{}
+	redoLSN := log.EndLSN()
+	checkpoint.RedoLSN = redoLSN
+	checkpoint.NextTxID = txns.NextTxID()
+	checkpoint.Txs = txns.Unfinished()
+	if err := pool.FlushAll(); err != nil {
+		return wal.InvalidLSN, fmt.Errorf("flush pages: %w", err)
+	}
+	encodedCheckpoint := checkpoint.Encode()
+	checkpointRecord := wal.Record{
+		Type: wal.TypeCheckpoint,
+		TxID: 0,
+		Data: encodedCheckpoint,
+	}
+	lsn, err := log.Append(checkpointRecord)
+	if err != nil {
+		return wal.InvalidLSN, fmt.Errorf("append checkpoint record: %w", err)
+	}
+	if err := log.Flush(lsn); err != nil {
+		return wal.InvalidLSN, fmt.Errorf("flush checkpoint record: %w", err)
+	}
+	if err := wal.WriteControl(log.Dir(), lsn); err != nil {
+		return wal.InvalidLSN, fmt.Errorf("write control file: %w", err)
+	}
+	return lsn, nil
+
+}
+
+// startPoint tells where recovery starts. It reads the control file of the log: if
+// there is none it returns found false (read the log from wal.FirstLSN). Otherwise
+// it reads the Checkpoint record that the file points at, and returns it with
+// found true.
+//
+// It returns wal.ErrCorrupt (as the control file reports it) when the file is
+// invalid, and an ErrInconsistent when it points at something that is not a
+// Checkpoint record: beyond the end of the log, at the middle of a record, or at a
+// record of another type.
+func startPoint(log *wal.Log) (cp wal.Checkpoint, found bool, err error) {
+	recoveredLSN, err := wal.ReadControl(log.Dir())
+	if err != nil {
+		return cp, false, fmt.Errorf("read control file: %w", err)
+	}
+	if recoveredLSN == wal.InvalidLSN {
+		return cp, false, nil
+	}
+	r, err := log.NewReader(recoveredLSN)
+	if err != nil {
+		return cp, false, fmt.Errorf("read checkpoint record at LSN %d: %w", recoveredLSN, err)
+	}
+	defer func() { _ = r.Close() }()
+	if !r.Next() {
+		if err := r.Err(); err != nil {
+			return cp, false, fmt.Errorf("read checkpoint record at LSN %d: %w", recoveredLSN, err)
+		}
+		return cp, false, fmt.Errorf("%w: no record at LSN %d", ErrInconsistent, recoveredLSN)
+	}
+	record := r.Record()
+	if record.Type != wal.TypeCheckpoint {
+		return cp, false, fmt.Errorf("%w: record at LSN %d is type %v, not Checkpoint", ErrInconsistent, recoveredLSN, record.Type)
+	}
+	body, err := wal.DecodeBody(record)
+	if err != nil {
+		return cp, false, fmt.Errorf("decode checkpoint record at LSN %d: %w", recoveredLSN, err)
+	}
+	cp, ok := body.(wal.Checkpoint)
+	if !ok {
+		return cp, false, fmt.Errorf("%w: record at LSN %d is type %v, not Checkpoint", ErrInconsistent, recoveredLSN, record.Type)
+	}
+	return cp, true, nil
+
+}
 
 // Stats says what Recover found and did.
 type Stats struct {
@@ -63,11 +153,18 @@ type Stats struct {
 // it does not know, or an error of the log or of the disk); the database must not
 // be used then.
 func Recover(log *wal.Log, pool *buffer.Pool) (Stats, error) {
-	a, err := analyze(log)
+	cp, found, err := startPoint(log)
+	if err != nil {
+		return Stats{}, fmt.Errorf("start point: %w", err)
+	}
+	if !found {
+		cp = wal.Checkpoint{RedoLSN: wal.FirstLSN, NextTxID: 1}
+	}
+	a, err := analyze(log, cp.RedoLSN, &cp)
 	if err != nil {
 		return Stats{}, fmt.Errorf("analysis: %w", err)
 	}
-	redone, skipped, err := redo(log, pool)
+	redone, skipped, err := redo(log, pool, cp.RedoLSN)
 	if err != nil {
 		return Stats{}, fmt.Errorf("redo: %w", err)
 	}
@@ -111,22 +208,43 @@ type loser struct {
 	next wal.LSN
 }
 
-// analyze reads the whole log of log, from wal.FirstLSN, and counts. It finds the
+// analyze reads the log of log, from start, and counts. It finds the
 // transactions without a Commit and, for each one, the record where its undo
 // starts (see loser). Only the compensation records have their body decoded, for
 // their UndoNext: for any other record the header (TxID, Type) is enough.
-func analyze(log *wal.Log) (analysis, error) {
+//
+// start is where the pass begins: wal.FirstLSN, or the RedoLSN of a checkpoint. cp
+// is that checkpoint, nil when there is none; the analysis then begins with what
+// the record says: nextTxID is at least cp.NextTxID, and the transactions cp.Txs
+// are losers from the start (they count in losers), whose undo starts at their
+// LastLSN (last and next are both LastLSN: the undo jumps over an Abort by itself).
+// The records that follow update them like the others. A record of TxID 0 belongs
+// to no transaction (a Checkpoint): it counts in records, and it is never a loser.
+func analyze(log *wal.Log, start wal.LSN, cp *wal.Checkpoint) (analysis, error) {
 	a := analysis{}
 	a.undo = make(map[uint64]loser)
 	seenTxIDsWithoutCommit := make(map[uint64]bool)
-	r, err := log.NewReader(wal.FirstLSN)
+	r, err := log.NewReader(start)
 	if err != nil {
 		return a, err
 	}
 	defer func() { _ = r.Close() }()
-	a.nextTxID = 1
+	if cp != nil {
+		a.nextTxID = cp.NextTxID
+		for _, tx := range cp.Txs {
+			a.undo[tx.TxID] = loser{last: tx.LastLSN, next: tx.LastLSN}
+			seenTxIDsWithoutCommit[tx.TxID] = true
+		}
+	} else {
+		a.nextTxID = 1
+	}
+
 	for r.Next() {
 		record := r.Record()
+		if record.TxID == 0 { // belongs to no transaction (a Checkpoint): never a loser
+			a.records++
+			continue
+		}
 		seenTxIDsWithoutCommit[record.TxID] = true
 		if record.Type == wal.TypeCommit {
 			a.committed++
@@ -182,13 +300,13 @@ func analyze(log *wal.Log) (analysis, error) {
 
 }
 
-// redo reads the whole log again, from wal.FirstLSN, and applies every record
+// redo reads the log again, from start, and applies every record
 // to the pages (see the package documentation). It returns how many records it
 // applied and how many the pages already had; the records that change no page
 // are in neither. A record of an unknown type is an error: it cannot be skipped
 // safely.
-func redo(log *wal.Log, pool *buffer.Pool) (redone, skipped int, err error) {
-	r, err := log.NewReader(wal.FirstLSN)
+func redo(log *wal.Log, pool *buffer.Pool, start wal.LSN) (redone, skipped int, err error) {
+	r, err := log.NewReader(start)
 	if err != nil {
 		return -1, -1, err
 	}

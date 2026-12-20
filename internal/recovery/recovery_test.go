@@ -381,7 +381,7 @@ func TestRedoRepeatsTheHistoryOfLosersToo(t *testing.T) {
 	e.append(1, a, wal.Commit{})
 	e.append(2, wal.InvalidLSN, ins(1, 0, 1, "running at the crash"))
 	e.flush()
-	redone, skipped, err := redo(e.log, e.pool)
+	redone, skipped, err := redo(e.log, e.pool, wal.FirstLSN)
 	if err != nil {
 		t.Fatal(err)
 	}
