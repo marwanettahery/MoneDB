@@ -45,6 +45,17 @@ func sameBody(a, b Body) bool {
 	case UndoDelete:
 		y, ok := b.(UndoDelete)
 		return ok && x.RelID == y.RelID && x.Page == y.Page && x.Slot == y.Slot && x.UndoNext == y.UndoNext && bytes.Equal(x.Tuple, y.Tuple)
+	case Checkpoint:
+		y, ok := b.(Checkpoint)
+		if !ok || x.RedoLSN != y.RedoLSN || x.NextTxID != y.NextTxID || len(x.Txs) != len(y.Txs) {
+			return false
+		}
+		for i := range x.Txs {
+			if x.Txs[i] != y.Txs[i] {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -78,7 +89,21 @@ func sampleBodies() map[string]Body {
 		"undo delete, last":   UndoDelete{RelID: 1, Page: 2, Slot: 3, UndoNext: InvalidLSN, Tuple: []byte("old row")},
 		"undo delete max":     UndoDelete{RelID: 1<<32 - 1, Page: 1<<32 - 1, Slot: 1<<16 - 1, UndoNext: 1<<64 - 1, Tuple: []byte{255}},
 		"undo delete empty":   UndoDelete{RelID: 4, Page: 5, Slot: 6, UndoNext: 8, Tuple: []byte{}},
+		"checkpoint":          Checkpoint{RedoLSN: 4096, NextTxID: 12, Txs: []TxState{{TxID: 7, LastLSN: 900}, {TxID: 9, LastLSN: 3000}}},
+		"checkpoint, no tx":   Checkpoint{RedoLSN: FirstLSN, NextTxID: 1},
+		"checkpoint, one tx":  Checkpoint{RedoLSN: 100, NextTxID: 5, Txs: []TxState{{TxID: 4, LastLSN: 96}}},
+		"checkpoint max":      Checkpoint{RedoLSN: 1<<64 - 1, NextTxID: 1<<64 - 1, Txs: []TxState{{TxID: 1<<64 - 1, LastLSN: 1<<64 - 1}}},
+		"checkpoint empty":    Checkpoint{},
+		"checkpoint many txs": manyTxs(1000),
 	}
+}
+
+func manyTxs(n int) Checkpoint {
+	c := Checkpoint{RedoLSN: 5000, NextTxID: uint64(n) + 1}
+	for i := range n {
+		c.Txs = append(c.Txs, TxState{TxID: uint64(i) + 1, LastLSN: LSN(8 + 10*i)})
+	}
+	return c
 }
 
 func manyColumns(n int) CreateTable {
@@ -104,6 +129,7 @@ func TestBodyTypes(t *testing.T) {
 		{LinkPage{}, 7},
 		{UndoInsert{}, 8},
 		{UndoDelete{}, 9},
+		{Checkpoint{}, 10},
 	}
 	for _, tc := range tests {
 		if got := tc.body.Type(); got != tc.want {
@@ -259,24 +285,37 @@ func TestDecodeBodyMalformed(t *testing.T) {
 		data []byte
 	}
 	cases := map[string]tc{
-		"insert, 9 bytes":           {TypeInsert, make([]byte, 9)},
-		"insert, empty":             {TypeInsert, nil},
-		"delete, 9 bytes":           {TypeDelete, make([]byte, 9)},
-		"delete, empty":             {TypeDelete, nil},
-		"commit with data":          {TypeCommit, []byte{0}},
-		"abort with data":           {TypeAbort, []byte{0}},
-		"drop table, 3 bytes":       {TypeDropTable, make([]byte, 3)},
-		"drop table, 5 bytes":       {TypeDropTable, make([]byte, 5)},
-		"drop table, empty":         {TypeDropTable, nil},
-		"link page, 11 bytes":       {TypeLinkPage, make([]byte, 11)},
-		"link page, 13 bytes":       {TypeLinkPage, make([]byte, 13)},
-		"link page, empty":          {TypeLinkPage, nil},
-		"undo insert, 17 bytes":     {TypeUndoInsert, make([]byte, 17)},
-		"undo insert, empty":        {TypeUndoInsert, nil},
-		"undo insert, an Insert":    {TypeUndoInsert, Insert{RelID: 1, Page: 2, Slot: 3, Tuple: []byte("abc")}.Encode()}, // 13 bytes: no UndoNext
-		"undo delete, 17 bytes":     {TypeUndoDelete, make([]byte, 17)},
-		"undo delete, empty":        {TypeUndoDelete, nil},
-		"create table, a byte left": {TypeCreateTable, append(append([]byte{}, create...), 0)},
+		"insert, 9 bytes":         {TypeInsert, make([]byte, 9)},
+		"insert, empty":           {TypeInsert, nil},
+		"delete, 9 bytes":         {TypeDelete, make([]byte, 9)},
+		"delete, empty":           {TypeDelete, nil},
+		"commit with data":        {TypeCommit, []byte{0}},
+		"abort with data":         {TypeAbort, []byte{0}},
+		"drop table, 3 bytes":     {TypeDropTable, make([]byte, 3)},
+		"drop table, 5 bytes":     {TypeDropTable, make([]byte, 5)},
+		"drop table, empty":       {TypeDropTable, nil},
+		"link page, 11 bytes":     {TypeLinkPage, make([]byte, 11)},
+		"link page, 13 bytes":     {TypeLinkPage, make([]byte, 13)},
+		"link page, empty":        {TypeLinkPage, nil},
+		"undo insert, 17 bytes":   {TypeUndoInsert, make([]byte, 17)},
+		"undo insert, empty":      {TypeUndoInsert, nil},
+		"undo insert, an Insert":  {TypeUndoInsert, Insert{RelID: 1, Page: 2, Slot: 3, Tuple: []byte("abc")}.Encode()}, // 13 bytes: no UndoNext
+		"undo delete, 17 bytes":   {TypeUndoDelete, make([]byte, 17)},
+		"undo delete, empty":      {TypeUndoDelete, nil},
+		"checkpoint, empty":       {TypeCheckpoint, nil},
+		"checkpoint, 19 bytes":    {TypeCheckpoint, make([]byte, 19)},
+		"checkpoint, a byte left": {TypeCheckpoint, append(Checkpoint{RedoLSN: 8, NextTxID: 2}.Encode(), 0)},
+		"checkpoint, tx missing":  {TypeCheckpoint, []byte{8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0}}, // announces 1, holds 0
+		"checkpoint, half a tx": {TypeCheckpoint, []byte{
+			8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, // announces 1
+			1, 2, 3, 4, 5, 6, 7, 8, // 8 bytes of the 16
+		}},
+		"checkpoint, 2 txs, holds 1": {TypeCheckpoint, []byte{
+			8, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, // announces 2
+			1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, // holds 1
+		}},
+		"checkpoint, 4 billion txs announced": {TypeCheckpoint, []byte{8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF}},
+		"create table, a byte left":           {TypeCreateTable, append(append([]byte{}, create...), 0)},
 		"create table, 65535 columns announced": {TypeCreateTable, []byte{
 			1, 0, 0, 0, 2, 0, 0, 0, 0, 0, // RelID, FirstPage, empty name
 			0xFF, 0xFF, // 65535 columns, and nothing after
@@ -296,7 +335,7 @@ func TestDecodeBodyMalformed(t *testing.T) {
 
 // TestDecodeBodyUnknownType : a type that is not one of ours.
 func TestDecodeBodyUnknownType(t *testing.T) {
-	for _, typ := range []Type{0, 10, 100, 255} {
+	for _, typ := range []Type{0, 11, 100, 255} {
 		if _, err := DecodeBody(Record{Type: typ, Data: []byte{1, 2, 3, 4}}); !errors.Is(err, ErrUnknownType) {
 			t.Errorf("type %d: err = %v, want ErrUnknownType", typ, err)
 		}
@@ -319,7 +358,7 @@ func TestDecodeBodyAnyBytes(t *testing.T) {
 				data[j] = byte(rng.Intn(4))
 			}
 		}
-		typ := Type(1 + rng.Intn(9))
+		typ := Type(1 + rng.Intn(10))
 		body, err := DecodeBody(Record{Type: typ, Data: data})
 		if err != nil {
 			if !errors.Is(err, ErrBadBody) {

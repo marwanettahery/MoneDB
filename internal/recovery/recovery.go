@@ -357,7 +357,7 @@ func redoCreateTable(pool *buffer.Pool, b wal.CreateTable) error {
 func undo(log *wal.Log, pool *buffer.Pool, losers map[uint64]loser) (int, error) {
 	undone := 0
 outer:
-	for true {
+	for {
 		txCandidate := uint64(0)
 		lCandidate := loser{}
 		for tx, l := range losers {

@@ -36,7 +36,17 @@ const (
 	TypeUndoInsert Type = 8
 	// TypeUndoDelete: a Delete was undone (a compensation record).
 	TypeUndoDelete Type = 9
+	// TypeCheckpoint: a checkpoint was taken (see Checkpoint).
+	TypeCheckpoint Type = 10
 )
+
+// checkpointHeaderSize is the size of what comes before the transactions in the
+// body of a Checkpoint: RedoLSN (8) + NextTxID (8) + number of transactions (4).
+const checkpointHeaderSize = 20
+
+// checkpointTxSize is the size of one transaction in the body of a Checkpoint:
+// TxID (8) + LastLSN (8).
+const checkpointTxSize = 16
 
 // tupleBodyHeaderSize is the size of what comes before the tuple in the body of
 // an Insert or a Delete: RelID (4) + Page (4) + Slot (2).
@@ -175,6 +185,47 @@ type UndoDelete struct {
 	Tuple    []byte
 }
 
+// Checkpoint says that, when it was taken, the pages of the database on disk had
+// every change of the log before RedoLSN, so that a recovery that starts at the
+// checkpoint does not need to read what is before. It is written by the
+// checkpoint, under the TxID 0 (it belongs to no transaction), and it is the
+// only record that is not about a change.
+//
+// RedoLSN is the LSN where the redo starts: the end of the log when the
+// checkpoint began. Every change before it is in the pages on disk.
+//
+// NextTxID is the id the next transaction will have: the ids that the records
+// before RedoLSN used are not read again by recovery, which must not give them
+// twice.
+//
+// Txs are the transactions that have no Commit record at that moment: the ones
+// that are running, and the ones that aborted (an Abort does not undo anything,
+// recovery does). For each one, LastLSN is the LSN of its last record, where the
+// undo starts: the records of a transaction before RedoLSN are not read by the
+// analysis, so this is the only place that tells it the transaction exists.
+// Their order is not meaningful, but the encoding keeps the one of the slice.
+//
+// Layout of the Data (little endian):
+//
+//	0       8     RedoLSN
+//	8       8     NextTxID
+//	16      4     number of transactions
+//	20      16*n  for every transaction: TxID (8), LastLSN (8)
+type Checkpoint struct {
+	RedoLSN  LSN
+	NextTxID uint64
+	Txs      []TxState
+}
+
+// TxState is a transaction without a Commit record, as a Checkpoint holds it.
+type TxState struct {
+	TxID    uint64
+	LastLSN LSN
+}
+
+// Type implements Body.
+func (Checkpoint) Type() Type { return TypeCheckpoint }
+
 // Type implements Body.
 func (Insert) Type() Type { return TypeInsert }
 
@@ -275,7 +326,7 @@ func NewRecord(txID uint64, prev LSN, b Body) Record {
 
 // DecodeBody is the inverse of NewRecord: it returns the body held by r, chosen
 // by r.Type. The result is one of Insert, Delete, Commit, Abort, CreateTable,
-// DropTable, LinkPage, UndoInsert or UndoDelete (values, not pointers).
+// DropTable, LinkPage, UndoInsert, UndoDelete or Checkpoint (values, not pointers).
 //
 // It returns ErrUnknownType when r.Type is not one of the types of this package,
 // and ErrBadBody when r.Data is not exactly the encoding of a body of that type:
@@ -336,6 +387,12 @@ func DecodeBody(r Record) (Body, error) {
 			return nil, err
 		}
 		return undo, nil
+	case TypeCheckpoint:
+		checkpoint, err := decodeCheckpoint(r.Data)
+		if err != nil {
+			return nil, err
+		}
+		return checkpoint, nil
 	default:
 		return nil, ErrUnknownType
 	}
@@ -469,4 +526,49 @@ func decodeUndoDelete(b []byte) (UndoDelete, error) {
 	undoNext := LSN(binary.LittleEndian.Uint64(b[10:18]))
 	tuple := append([]byte{}, b[undoBodyHeaderSize:]...)
 	return UndoDelete{RelID: relID, Page: page, Slot: slot, UndoNext: undoNext, Tuple: tuple}, nil
+}
+
+// Encode implements Body.
+func (r Checkpoint) Encode() []byte {
+	data := make([]byte, checkpointHeaderSize+len(r.Txs)*checkpointTxSize)
+	binary.LittleEndian.PutUint64(data[0:8], uint64(r.RedoLSN))
+	binary.LittleEndian.PutUint64(data[8:16], r.NextTxID)
+	binary.LittleEndian.PutUint32(data[16:20], uint32(len(r.Txs)))
+
+	for i, tx := range r.Txs {
+		offset := checkpointHeaderSize + i*checkpointTxSize
+		binary.LittleEndian.PutUint64(data[offset:offset+8], tx.TxID)
+		binary.LittleEndian.PutUint64(data[offset+8:offset+16], uint64(tx.LastLSN))
+	}
+
+	return data
+
+}
+
+// decodeCheckpoint is the inverse of Checkpoint.Encode. It checks the length
+// before it reads, and that no byte is left at the end: the number of
+// transactions comes from the data, so it must not be trusted to allocate.
+func decodeCheckpoint(b []byte) (Checkpoint, error) {
+	checkpoint := Checkpoint{}
+	if len(b) < checkpointHeaderSize {
+		return checkpoint, ErrBadBody
+	}
+
+	checkpoint.RedoLSN = LSN(binary.LittleEndian.Uint64(b[0:8]))
+	checkpoint.NextTxID = binary.LittleEndian.Uint64(b[8:16])
+	numTxs := int(binary.LittleEndian.Uint32(b[16:20]))
+
+	expectedLength := checkpointHeaderSize + numTxs*checkpointTxSize
+	if len(b) != expectedLength {
+		return checkpoint, ErrBadBody
+	}
+
+	checkpoint.Txs = make([]TxState, numTxs)
+	for i := 0; i < numTxs; i++ {
+		offset := checkpointHeaderSize + i*checkpointTxSize
+		checkpoint.Txs[i].TxID = binary.LittleEndian.Uint64(b[offset : offset+8])
+		checkpoint.Txs[i].LastLSN = LSN(binary.LittleEndian.Uint64(b[offset+8 : offset+16]))
+	}
+
+	return checkpoint, nil
 }
