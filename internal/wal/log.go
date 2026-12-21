@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,8 +33,16 @@ type Log struct {
 	writtenLSN LSN    // everything before is written to the files (maybe not synced)
 	flushedLSN LSN    // everything before is synced: durable
 	closed     bool
+	notify     chan struct{}
 }
 
+// wake wakes the goroutines that wait in WaitFlushed: l.mu must be held.
+func (l *Log) wake() {
+	if l.notify != nil {
+		close(l.notify)
+	}
+	l.notify = nil
+}
 func listSegments(dir string) ([]uint64, error) {
 	segmLists := make([]uint64, 0)
 	files, err := os.ReadDir(dir)
@@ -322,6 +331,7 @@ func (l *Log) Flush(upTo LSN) error {
 
 // flushLocked is Flush without the lock and the closed check: l.mu must be held.
 func (l *Log) flushLocked(upTo LSN) error {
+	before := l.flushedLSN
 	if upTo < l.flushedLSN {
 		return nil
 	}
@@ -356,7 +366,11 @@ func (l *Log) flushLocked(upTo LSN) error {
 		l.file = nil
 
 	}
+
 	l.flushedLSN = l.writtenLSN
+	if l.flushedLSN > before {
+		l.wake()
+	}
 	return nil
 }
 
@@ -396,6 +410,47 @@ func (l *Log) NewReader(from LSN) (*Reader, error) {
 	return newReader(l.dir, l.segSize, from)
 }
 
+// WaitFlushed blocks until the log is durable beyond after (FlushedLSN() > after),
+// and returns FlushedLSN. It is how a reader follows the log as it grows (the
+// replication): read what is durable, then wait for more.
+//
+//   - If FlushedLSN is already greater than after, it returns at once, whatever
+//     the state of ctx.
+//   - Only a Flush (or Close) that makes more records durable wakes it: an Append
+//     alone does not, and a Flush that has nothing to write does not either.
+//     One Flush wakes every goroutine that waits.
+//   - If ctx ends first, it returns ctx.Err() (context.Canceled or
+//     context.DeadlineExceeded). The log is not changed.
+//   - It returns ErrClosed if the log is closed, before the call or while it waits.
+//   - It does not hold the lock of the log while it waits: Append, Flush and the
+//     other methods work meanwhile. It is safe for concurrent use.
+//
+// FlushedLSN is always the end of a record, so what is durable below it is made
+// of whole records.
+func (l *Log) WaitFlushed(ctx context.Context, after LSN) (LSN, error) {
+	for {
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return InvalidLSN, ErrClosed
+		}
+		if flushed := l.flushedLSN; flushed > after {
+			l.mu.Unlock()
+			return flushed, nil
+		}
+		if l.notify == nil {
+			l.notify = make(chan struct{})
+		}
+		notify := l.notify
+		l.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return InvalidLSN, ctx.Err()
+		case <-notify: // woken: check again, under the lock
+		}
+	}
+}
+
 // Close flushes the log and closes the files. After Close, the other methods
 // return ErrClosed (EndLSN and FlushedLSN still answer). Closing twice is not
 // an error.
@@ -407,6 +462,7 @@ func (l *Log) Close() error {
 	}
 	l.closed = true
 	err := l.flushLocked(l.endLSN)
+	l.wake()
 	if l.file != nil {
 		if cerr := l.file.Close(); err == nil {
 			err = cerr

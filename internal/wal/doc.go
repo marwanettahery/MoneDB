@@ -48,4 +48,11 @@
 //
 // Append only adds a record to memory. A record is on stable storage once
 // Flush (or Close) returned for its LSN.
+//
+// # Following the log
+//
+// A reader that wants the records as they become durable (replication) reads up
+// to FlushedLSN, then calls WaitFlushed to be woken when more is durable. Only
+// what is durable should be sent elsewhere: a record that is in the files but not
+// synced yet can be lost in a crash.
 package wal
