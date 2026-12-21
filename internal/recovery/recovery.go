@@ -313,33 +313,12 @@ func redo(log *wal.Log, pool *buffer.Pool, start wal.LSN) (redone, skipped int, 
 	defer func() { _ = r.Close() }()
 	for r.Next() {
 		record := r.Record()
-		body, err := wal.DecodeBody(record)
+		applied, relevant, err := redoRecord(pool, record)
 		if err != nil {
-			return redone, skipped, fmt.Errorf("record at LSN %d: %w", record.LSN, err)
+			return redone, skipped, err
 		}
-		var applied bool
-		switch b := body.(type) {
-		case wal.UndoInsert:
-			applied, err = redoUndoInsert(pool, record.LSN, b)
-		case wal.UndoDelete:
-			applied, err = redoUndoDelete(pool, record.LSN, b)
-		case wal.Insert:
-			applied, err = redoInsert(pool, record.LSN, b)
-		case wal.Delete:
-			applied, err = redoDelete(pool, record.LSN, b)
-		case wal.LinkPage:
-			applied, err = redoLinkPage(pool, record.LSN, b)
-		case wal.CreateTable:
-			if err := redoCreateTable(pool, b); err != nil {
-				return redone, skipped, fmt.Errorf("record at LSN %d: %w", record.LSN, err)
-			}
+		if !relevant {
 			continue
-		default:
-			// Commit, Abort, DropTable: they change no page.
-			continue
-		}
-		if err != nil {
-			return redone, skipped, fmt.Errorf("record at LSN %d: %w", record.LSN, err)
 		}
 		if applied {
 			redone++
@@ -348,6 +327,38 @@ func redo(log *wal.Log, pool *buffer.Pool, start wal.LSN) (redone, skipped int, 
 		}
 	}
 	return redone, skipped, r.Err()
+}
+
+// redoRecord applies one record to the pages. relevant is false for the records
+// that are counted as neither applied nor skipped.
+func redoRecord(pool *buffer.Pool, record wal.Record) (applied, relevant bool, err error) {
+	body, err := wal.DecodeBody(record)
+	if err != nil {
+		return false, false, fmt.Errorf("record at LSN %d: %w", record.LSN, err)
+	}
+	switch b := body.(type) {
+	case wal.UndoInsert:
+		applied, err = redoUndoInsert(pool, record.LSN, b)
+	case wal.UndoDelete:
+		applied, err = redoUndoDelete(pool, record.LSN, b)
+	case wal.Insert:
+		applied, err = redoInsert(pool, record.LSN, b)
+	case wal.Delete:
+		applied, err = redoDelete(pool, record.LSN, b)
+	case wal.LinkPage:
+		applied, err = redoLinkPage(pool, record.LSN, b)
+	case wal.CreateTable:
+		if err := redoCreateTable(pool, b); err != nil {
+			return false, false, fmt.Errorf("record at LSN %d: %w", record.LSN, err)
+		}
+		return false, false, nil
+	default:
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("record at LSN %d: %w", record.LSN, err)
+	}
+	return applied, true, nil
 }
 
 // redoOnPage is the rule that makes redo idempotent. It gets page id from the

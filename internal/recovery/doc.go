@@ -96,6 +96,13 @@
 // a Checkpoint record of the log (ErrInconsistent), stops recovery: it must not
 // guess, the segments before the checkpoint may be gone.
 //
+// # Replaying on a replica
+//
+// Replay is the redo of Recover without an end: it applies the records of the log
+// to the pages as they become durable (wal.Log.WaitFlushed). A replica runs it on
+// its own log, which the replication fills with the records of the primary. It
+// never undoes anything and never writes in the log.
+//
 // # What is not done yet
 //
 // The rollback of a statement that fails while the server runs (the Abort of the
