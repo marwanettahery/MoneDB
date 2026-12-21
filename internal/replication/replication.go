@@ -9,8 +9,9 @@
 // every record it receives the same LSN as the primary did. The pages of the
 // replica are then brought up to date from its log, like a recovery does.
 //
-// This package is the first half: the primary sends. The replica side comes
-// after.
+// This package holds both sides: the primary sends (Stream, Serve), the replica
+// receives (Follow) and keeps a durable copy of the log. Bringing the pages of the
+// replica up to date from that copy comes after.
 //
 // # The connection
 //
@@ -47,6 +48,10 @@ var (
 	// ErrBadStart is returned by Stream for a start that is not the LSN of a
 	// record of the log (the middle of a record, for instance).
 	ErrBadStart = errors.New("replication: the start is not the LSN of a record")
+	// ErrDiverged is returned by Follow when the primary sends a record whose LSN
+	// is not the end of the log of the replica: the two logs are not the same up
+	// to there, and nothing can be repaired by receiving more.
+	ErrDiverged = errors.New("replication: the log of the replica differs from the primary's")
 	// ErrAhead is returned by Stream for a start after the end of the durable
 	// log of the primary: the replica has records that the primary does not have.
 	ErrAhead = errors.New("replication: the replica is ahead of the primary")
