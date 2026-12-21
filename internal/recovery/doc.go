@@ -99,7 +99,7 @@
 // # What is not done yet
 //
 // The rollback of a statement that fails while the server runs (the Abort of the
-// engine) still undoes nothing: it is undone at the next start only. Nothing takes
-// checkpoints by itself yet, and the segments that a checkpoint makes useless are
-// not removed: both come later.
+// engine) still undoes nothing: it is undone at the next start only. The segments
+// that a checkpoint makes useless are not removed: it comes later. The server
+// takes checkpoints by itself (server.Config.CheckpointInterval).
 package recovery

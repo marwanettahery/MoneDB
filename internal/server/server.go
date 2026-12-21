@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/marwanettahery/MoneDB/internal/catalog"
 	"github.com/marwanettahery/MoneDB/internal/executor"
@@ -42,6 +43,11 @@ const (
 type Config struct {
 	Addr    string
 	DataDir string
+
+	// CheckpointInterval is the time between two automatic checkpoints, taken
+	// while the server serves (see checkpointLoop). Zero, the default, takes
+	// none: only Checkpoint does.
+	CheckpointInterval time.Duration
 }
 
 // Server is a MoneDB TCP server. It owns the database: the file on disk, the
@@ -186,7 +192,11 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	// Wait blocks until every handler is over.
 	var wg sync.WaitGroup
 	defer wg.Wait()
-
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.checkpointLoop(ctx)
+	}()
 	for {
 		conn, err := ln.Accept() // blocks until a client connects
 		if err != nil {

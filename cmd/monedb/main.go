@@ -6,21 +6,28 @@
 //	-addr         MONEDB_ADDR          TCP address of the database
 //	-data         MONEDB_DATA_DIR      directory of the database files
 //	-health-addr  MONEDB_HEALTH_ADDR   HTTP address of /healthz and /readyz (empty: no probes)
+//	-checkpoint-interval  MONEDB_CHECKPOINT_INTERVAL  time between two automatic checkpoints, e.g. 30s (0: none)
 package main
 
 import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/marwanettahery/MoneDB/internal/health"
 	"github.com/marwanettahery/MoneDB/internal/server"
 )
+
+// defaultCheckpointInterval bounds the log that a restart has to read: a
+// checkpoint every 30 seconds, when something was written.
+const defaultCheckpointInterval = 30 * time.Second
 
 // envOr returns the environment variable key, or def when it is empty or unset.
 func envOr(key, def string) string {
@@ -30,11 +37,30 @@ func envOr(key, def string) string {
 	return def
 }
 
+// envDuration returns the duration in the environment variable key, or def when
+// it is empty or unset. A value that is not a duration stops the program: a
+// typo must not silently turn the checkpoints off.
+func envDuration(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", key, err)
+		os.Exit(1)
+	}
+	return d
+}
+
 func main() {
 	addr := flag.String("addr", envOr("MONEDB_ADDR", "127.0.0.1:5433"), "TCP address to listen on")
 	dataDir := flag.String("data", envOr("MONEDB_DATA_DIR", "./data"), "directory where database files are stored")
 	healthAddr := flag.String("health-addr", envOr("MONEDB_HEALTH_ADDR", ""),
 		"HTTP address of the /healthz and /readyz probes (empty: disabled)")
+	checkpointInterval := flag.Duration("checkpoint-interval",
+		envDuration("MONEDB_CHECKPOINT_INTERVAL", defaultCheckpointInterval),
+		"time between two automatic checkpoints (0: disabled)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -66,7 +92,7 @@ func main() {
 		}()
 	}
 
-	srv, err := server.New(server.Config{Addr: *addr, DataDir: *dataDir}, logger)
+	srv, err := server.New(server.Config{Addr: *addr, DataDir: *dataDir, CheckpointInterval: *checkpointInterval}, logger)
 	if err != nil {
 		logger.Error("cannot open the database", "dir", *dataDir, "err", err)
 		stop()
