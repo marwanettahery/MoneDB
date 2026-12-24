@@ -7,6 +7,8 @@
 //	-data         MONEDB_DATA_DIR      directory of the database files
 //	-health-addr  MONEDB_HEALTH_ADDR   HTTP address of /healthz and /readyz (empty: no probes)
 //	-checkpoint-interval  MONEDB_CHECKPOINT_INTERVAL  time between two automatic checkpoints, e.g. 30s (0: none)
+//	-replication-addr  MONEDB_REPLICATION_ADDR  TCP address on which replicas connect (empty: none can)
+//	-replica-of  MONEDB_REPLICA_OF  replication address of the primary to follow (empty: this is a primary)
 package main
 
 import (
@@ -61,6 +63,10 @@ func main() {
 	checkpointInterval := flag.Duration("checkpoint-interval",
 		envDuration("MONEDB_CHECKPOINT_INTERVAL", defaultCheckpointInterval),
 		"time between two automatic checkpoints (0: disabled)")
+	replicationAddr := flag.String("replication-addr", envOr("MONEDB_REPLICATION_ADDR", ""),
+		"TCP address on which replicas connect (empty: none can)")
+	replicaOf := flag.String("replica-of", envOr("MONEDB_REPLICA_OF", ""),
+		"replication address of the primary to follow (empty: this server is a primary)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -92,7 +98,13 @@ func main() {
 		}()
 	}
 
-	srv, err := server.New(server.Config{Addr: *addr, DataDir: *dataDir, CheckpointInterval: *checkpointInterval}, logger)
+	srv, err := server.New(server.Config{
+		Addr:               *addr,
+		DataDir:            *dataDir,
+		CheckpointInterval: *checkpointInterval,
+		ReplicationAddr:    *replicationAddr,
+		ReplicaOf:          *replicaOf,
+	}, logger)
 	if err != nil {
 		logger.Error("cannot open the database", "dir", *dataDir, "err", err)
 		stop()

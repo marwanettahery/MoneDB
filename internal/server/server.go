@@ -16,11 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/marwanettahery/MoneDB/internal/catalog"
 	"github.com/marwanettahery/MoneDB/internal/executor"
 	"github.com/marwanettahery/MoneDB/internal/recovery"
+	"github.com/marwanettahery/MoneDB/internal/replication"
 	"github.com/marwanettahery/MoneDB/internal/sql/ast"
 	"github.com/marwanettahery/MoneDB/internal/sql/parser"
 	"github.com/marwanettahery/MoneDB/internal/storage/buffer"
@@ -48,6 +50,21 @@ type Config struct {
 	// while the server serves (see checkpointLoop). Zero, the default, takes
 	// none: only Checkpoint does.
 	CheckpointInterval time.Duration
+
+	// ReplicationAddr is the TCP address on which the server sends its log to the
+	// replicas (replication.Serve). It is bound by New, so that a bad address is
+	// an error at the start and "127.0.0.1:0" can be resolved (ReplicationAddr).
+	// Empty, the default, means no replica can connect.
+	ReplicationAddr string
+
+	// ReplicaOf is the replication address of the primary that this server
+	// follows. Empty, the default, makes a primary. Set, the server is a replica
+	// (see replica.go): read-only, with the log and the pages of the primary.
+	ReplicaOf string
+
+	// ReconnectInterval is the time a replica waits before it connects again to
+	// its primary after it lost it. Zero means DefaultReconnectInterval.
+	ReconnectInterval time.Duration
 }
 
 // Server is a MoneDB TCP server. It owns the database: the file on disk, the
@@ -65,6 +82,15 @@ type Server struct {
 	// mu serializes the statements: the heap files are not safe for
 	// concurrent use, so two clients must never execute at the same time.
 	mu sync.Mutex
+
+	// replLn is the listener of the replicas, nil without Config.ReplicationAddr.
+	replLn net.Listener
+	// replica is true as long as the server is a replica (see replica.go).
+	replica atomic.Bool
+	// replicaCancel stops followLoop and replayLoop; Serve sets it.
+	replicaCancel context.CancelFunc
+	// replicaWG waits for those two loops.
+	replicaWG sync.WaitGroup
 }
 
 // New opens the database stored in cfg.DataDir and returns a server for it.
@@ -87,6 +113,15 @@ type Server struct {
 //     restart;
 //   - the executor runs every statement in a transaction (executor.New with the
 //     manager).
+//
+// Two settings change what New does (see replica.go):
+//
+//   - With Config.ReplicationAddr it also binds that address (net.Listen) for the
+//     replicas, and closes what it opened if that fails; Serve then serves the
+//     replicas on it, and Close closes it.
+//   - With Config.ReplicaOf the server is a replica: no recovery.Recover (the log
+//     must stay the primary's) and so no transaction manager, and an executor
+//     without one; the catalog is opened on the pages as they are.
 func New(cfg Config, logger *slog.Logger) (*Server, error) {
 	dm, err := disk.Open(filepath.Join(cfg.DataDir, dbFileName))
 	if err != nil {
@@ -99,28 +134,34 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 	}
 	pool := buffer.New(dm, poolSize)
 	pool.SetLog(l)
-	// The pages are repaired from the log before anything reads them.
-	stats, err := recovery.Recover(l, pool)
-	if err != nil {
-		_ = dm.Close() // the file is open: do not leak it
-		_ = l.Close()
-		return nil, fmt.Errorf("recovery: %w", err)
+	isReplica := cfg.ReplicaOf != ""
+	// A replica must not recover: the undo would write in its log, which has to
+	// stay the primary's. It has no transaction manager either (see replica.go).
+	var txnManager *txn.Manager
+	if !isReplica {
+		// The pages are repaired from the log before anything reads them.
+		stats, err := recovery.Recover(l, pool)
+		if err != nil {
+			_ = dm.Close() // the file is open: do not leak it
+			_ = l.Close()
+			return nil, fmt.Errorf("recovery: %w", err)
+		}
+		logger.Info("recovery done",
+			"records", stats.Records,
+			"redone", stats.Redone,
+			"skipped", stats.Skipped,
+			"committed", stats.Committed,
+			"losers", stats.Losers,
+			"undone", stats.Undone)
+		txnManager = txn.NewManager(l, stats.NextTxID)
 	}
-	logger.Info("recovery done",
-		"records", stats.Records,
-		"redone", stats.Redone,
-		"skipped", stats.Skipped,
-		"committed", stats.Committed,
-		"losers", stats.Losers,
-		"undone", stats.Undone)
 	cat, err := catalog.Open(pool)
 	if err != nil {
 		_ = dm.Close() // the file is open: do not leak it
 		_ = l.Close()
 		return nil, err
 	}
-	txnManager := txn.NewManager(l, stats.NextTxID)
-	return &Server{
+	s := &Server{
 		cfg:    cfg,
 		logger: logger,
 		disk:   dm,
@@ -128,7 +169,19 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 		log:    l,
 		txns:   txnManager,
 		exec:   executor.New(cat, txnManager),
-	}, nil
+	}
+	s.replica.Store(isReplica)
+	if cfg.ReplicationAddr != "" {
+		var lc net.ListenConfig
+		ln, err := lc.Listen(context.Background(), "tcp", cfg.ReplicationAddr)
+		if err != nil {
+			_ = dm.Close()
+			_ = l.Close()
+			return nil, fmt.Errorf("listen for replicas on %s: %w", cfg.ReplicationAddr, err)
+		}
+		s.replLn = ln
+	}
+	return s, nil
 }
 
 // Checkpoint takes a checkpoint of the database (recovery.Checkpoint): the next
@@ -149,13 +202,17 @@ func (s *Server) Checkpoint() error {
 // Close makes the database durable and releases it: it writes every dirty page
 // of the buffer pool to disk (FlushAll), then closes the file, then the log
 // (after the pages: FlushAll may have to flush the log first). It must be
-// called once, after ListenAndServe has returned.
+// called once, after ListenAndServe has returned. It also closes the listener of
+// the replicas, if Serve did not.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	flushErr := s.pool.FlushAll()
 	closeErr := s.disk.Close()
 	logErr := s.log.Close()
+	if s.replLn != nil {
+		_ = s.replLn.Close()
+	}
 	return errors.Join(flushErr, closeErr, logErr)
 }
 
@@ -182,6 +239,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 //     net.ErrClosed), and only after every handler has returned: use a
 //     sync.WaitGroup (Add before starting the goroutine, Done when it ends).
 //   - Any other Accept error is logged and the loop goes on.
+//   - Besides the clients, Serve runs, each in a goroutine that it waits for before
+//     it returns: checkpointLoop; replication.Serve on the listener of the
+//     replicas, when there is one; and, for a replica, followLoop and replayLoop
+//     (with a context of their own, that ctx ends and that Promote cancels).
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	// When ctx is canceled, close the listener: this unblocks Accept below.
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -197,6 +258,33 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		defer wg.Done()
 		s.checkpointLoop(ctx)
 	}()
+	if s.replLn != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := replication.Serve(ctx, s.replLn, s.log, s.logger)
+			if err != nil {
+				s.logger.Warn("replication: serve replicas", "err", err)
+			}
+		}()
+	}
+	if s.replica.Load() {
+		rctx, cancel := context.WithCancel(ctx)
+		s.replicaCancel = cancel
+		defer s.replicaWG.Wait()
+		defer cancel()
+		s.replicaWG.Add(1)
+
+		go func() {
+			defer s.replicaWG.Done()
+			s.followLoop(rctx)
+		}()
+		s.replicaWG.Add(1)
+		go func() {
+			defer s.replicaWG.Done()
+			s.replayLoop(rctx)
+		}()
+	}
 	for {
 		conn, err := ln.Accept() // blocks until a client connects
 		if err != nil {
@@ -247,12 +335,38 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 // executor (one statement at a time, under s.mu) and formats the outcome with
 // formatResult. Any error, from the parser or the executor, becomes the single
 // line "ERROR: <message>"; execute itself never fails.
+//
+// Two things come before the usual path (see replica.go):
+//
+//   - The line PROMOTE (any case, spaces around) is the command that promotes a
+//     replica: it answers "PROMOTED", or the error of Promote. It runs before s.mu
+//     is taken, because Promote waits for the loops that take it.
+//   - On a replica, under s.mu: anything but a SELECT is refused with "ERROR:
+//     read-only replica: only SELECT is allowed", and a SELECT runs on a catalog
+//     opened again from the pages (the executor is replaced).
 func (s *Server) execute(query string) string {
+	if strings.EqualFold(strings.TrimSpace(query), "PROMOTE") {
+		if err := s.Promote(); err != nil {
+			return "ERROR: " + err.Error()
+		}
+		return "PROMOTED"
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	stmt, err := parser.Parse(query)
 	if err != nil {
 		return "ERROR: " + err.Error()
+	}
+	if s.replica.Load() {
+		if _, ok := stmt.(*ast.SelectStmt); !ok {
+			return "ERROR: read-only replica: only SELECT is allowed"
+		}
+		cat, err := catalog.Open(s.pool)
+		if err != nil {
+			return "ERROR: " + err.Error()
+		}
+		s.exec = executor.New(cat, nil)
 	}
 	res, err := s.exec.Execute(stmt)
 	if err != nil {

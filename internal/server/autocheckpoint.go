@@ -33,6 +33,9 @@ func (s *Server) checkpointLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if s.replica.Load() {
+				continue // a checkpoint writes in the log, which is the primary's
+			}
 			if lastLSN == s.log.EndLSN() {
 				continue // no log growth, skip checkpoint
 			}
