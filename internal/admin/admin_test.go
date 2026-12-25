@@ -2,6 +2,8 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +15,32 @@ import (
 const token = "s3cret-token"
 
 var replica = server.Status{Role: server.RoleReplica, FlushedLSN: 4242, Following: "primary-0:5434"}
+
+// fakeNode is a Node that counts what it is asked. Promote fails with promoteErr
+// when it is set; otherwise it makes the node a primary that follows nobody.
+type fakeNode struct {
+	current     server.Status
+	promoteErr  error
+	statusReads int
+	promotions  int
+}
+
+func (n *fakeNode) Status() server.Status {
+	n.statusReads++
+	return n.current
+}
+
+func (n *fakeNode) Promote() error {
+	n.promotions++
+	if n.promoteErr != nil {
+		return n.promoteErr
+	}
+	n.current.Role = server.RolePrimary
+	n.current.Following = ""
+	return nil
+}
+
+func newReplica() *fakeNode { return &fakeNode{current: replica} }
 
 // call sends one request to h. A non-empty authorization is sent as the
 // Authorization header.
@@ -28,23 +56,26 @@ func call(h http.Handler, method, path, authorization string) *httptest.Response
 
 func bearer(t string) string { return "Bearer " + t }
 
-func fixed(s server.Status) func() server.Status { return func() server.Status { return s } }
+func decodeStatus(t *testing.T, rec *httptest.ResponseRecorder) server.Status {
+	t.Helper()
+	var got server.Status
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("the body is not JSON: %v\n%s", err, rec.Body)
+	}
+	return got
+}
 
 // TestStatusAnswersWithTheStatusOfTheServer : 200, JSON, the status that the
-// function gives.
+// node gives.
 func TestStatusAnswersWithTheStatusOfTheServer(t *testing.T) {
-	rec := call(Handler(token, fixed(replica)), http.MethodGet, "/status", bearer(token))
+	rec := call(Handler(token, newReplica()), http.MethodGet, "/status", bearer(token))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status code = %d, want 200", rec.Code)
 	}
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Errorf("Content-Type = %q, want application/json", ct)
 	}
-	var got server.Status
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("the body is not JSON: %v\n%s", err, rec.Body)
-	}
-	if got != replica {
+	if got := decodeStatus(t, rec); got != replica {
 		t.Errorf("status = %+v, want %+v", got, replica)
 	}
 }
@@ -53,7 +84,7 @@ func TestStatusAnswersWithTheStatusOfTheServer(t *testing.T) {
 // for a primary.
 func TestStatusJSONFields(t *testing.T) {
 	fields := func(s server.Status) map[string]any {
-		rec := call(Handler(token, fixed(s)), http.MethodGet, "/status", bearer(token))
+		rec := call(Handler(token, &fakeNode{current: s}), http.MethodGet, "/status", bearer(token))
 		var m map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
 			t.Fatalf("not JSON: %v", err)
@@ -75,20 +106,18 @@ func TestStatusJSONFields(t *testing.T) {
 
 // TestStatusIsReadAtEveryRequest : nothing is kept from one request to the next.
 func TestStatusIsReadAtEveryRequest(t *testing.T) {
-	lsn := uint64(1)
-	h := Handler(token, func() server.Status { return server.Status{Role: server.RolePrimary, FlushedLSN: lsn} })
+	node := &fakeNode{current: server.Status{Role: server.RolePrimary}}
+	h := Handler(token, node)
 	for _, want := range []uint64{1, 2, 9} {
-		lsn = want
-		var got server.Status
-		_ = json.Unmarshal(call(h, http.MethodGet, "/status", bearer(token)).Body.Bytes(), &got)
-		if got.FlushedLSN != want {
+		node.current.FlushedLSN = want
+		if got := decodeStatus(t, call(h, http.MethodGet, "/status", bearer(token))); got.FlushedLSN != want {
 			t.Errorf("flushedLSN = %d, want %d", got.FlushedLSN, want)
 		}
 	}
 }
 
 // TestRequestsWithoutTheTokenAreRefused : whatever is wrong with the header, 401,
-// the status is not read and nothing of it is in the answer.
+// and the node is not touched: not read, and above all not promoted.
 func TestRequestsWithoutTheTokenAreRefused(t *testing.T) {
 	cases := map[string]string{
 		"no header":                "",
@@ -99,52 +128,71 @@ func TestRequestsWithoutTheTokenAreRefused(t *testing.T) {
 		"another scheme":           "Basic " + token,
 		"Bearer and nothing after": "Bearer ",
 	}
+	requests := [][2]string{{http.MethodGet, "/status"}, {http.MethodPost, "/promote"}}
 	for name, header := range cases {
-		t.Run(name, func(t *testing.T) {
-			reads := 0
-			h := Handler(token, func() server.Status { reads++; return replica })
-			rec := call(h, http.MethodGet, "/status", header)
-			if rec.Code != http.StatusUnauthorized {
-				t.Errorf("status code = %d, want 401", rec.Code)
-			}
-			if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
-				t.Errorf("WWW-Authenticate = %q, want Bearer", got)
-			}
-			if reads != 0 {
-				t.Errorf("the status was read %d times for a refused request", reads)
-			}
-			if strings.Contains(rec.Body.String(), "flushedLSN") || strings.Contains(rec.Body.String(), "primary-0") {
-				t.Errorf("the answer leaks the status: %s", rec.Body)
-			}
-		})
+		for _, req := range requests {
+			t.Run(name+" "+req[1], func(t *testing.T) {
+				node := newReplica()
+				rec := call(Handler(token, node), req[0], req[1], header)
+				if rec.Code != http.StatusUnauthorized {
+					t.Errorf("status code = %d, want 401", rec.Code)
+				}
+				if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+					t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+				}
+				if node.statusReads != 0 || node.promotions != 0 {
+					t.Errorf("a refused request touched the node: %d reads, %d promotions",
+						node.statusReads, node.promotions)
+				}
+				if strings.Contains(rec.Body.String(), "flushedLSN") || strings.Contains(rec.Body.String(), "primary-0") {
+					t.Errorf("the answer leaks the status: %s", rec.Body)
+				}
+			})
+		}
 	}
 }
 
 // TestWithoutAConfiguredTokenNothingIsServed : an empty header must not match an
-// empty token.
+// empty token, and nothing is promoted.
 func TestWithoutAConfiguredTokenNothingIsServed(t *testing.T) {
-	h := Handler("", fixed(replica))
+	node := newReplica()
+	h := Handler("", node)
 	for _, header := range []string{"", "Bearer ", "Bearer", bearer("anything")} {
-		if rec := call(h, http.MethodGet, "/status", header); rec.Code != http.StatusUnauthorized {
-			t.Errorf("header %q: status code = %d, want 401", header, rec.Code)
+		for _, req := range [][2]string{{http.MethodGet, "/status"}, {http.MethodPost, "/promote"}} {
+			if rec := call(h, req[0], req[1], header); rec.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s with header %q: status code = %d, want 401", req[0], req[1], header, rec.Code)
+			}
 		}
+	}
+	if node.promotions != 0 {
+		t.Errorf("the node was promoted %d times by requests without a valid token", node.promotions)
 	}
 }
 
-// TestOnlyGETIsAllowed : 405 and the allowed method, but only for a caller that has
-// the token.
-func TestOnlyGETIsAllowed(t *testing.T) {
-	h := Handler(token, fixed(replica))
-	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
-		rec := call(h, method, "/status", bearer(token))
+// TestOnlyTheRightMethodIsAllowed : 405 and the allowed method, but only for a caller
+// that has the token.
+func TestOnlyTheRightMethodIsAllowed(t *testing.T) {
+	cases := []struct{ path, allowed, wrong string }{
+		{"/status", http.MethodGet, http.MethodPost},
+		{"/status", http.MethodGet, http.MethodDelete},
+		{"/promote", http.MethodPost, http.MethodGet},
+		{"/promote", http.MethodPost, http.MethodPut},
+	}
+	for _, c := range cases {
+		node := newReplica()
+		h := Handler(token, node)
+		rec := call(h, c.wrong, c.path, bearer(token))
 		if rec.Code != http.StatusMethodNotAllowed {
-			t.Errorf("%s with the token: status code = %d, want 405", method, rec.Code)
+			t.Errorf("%s %s with the token: status code = %d, want 405", c.wrong, c.path, rec.Code)
 		}
-		if allow := rec.Header().Get("Allow"); !strings.Contains(allow, "GET") {
-			t.Errorf("%s: Allow = %q, want GET", method, allow)
+		if allow := rec.Header().Get("Allow"); !strings.Contains(allow, c.allowed) {
+			t.Errorf("%s %s: Allow = %q, want %s", c.wrong, c.path, allow, c.allowed)
 		}
-		if rec := call(h, method, "/status", ""); rec.Code != http.StatusUnauthorized {
-			t.Errorf("%s without the token: status code = %d, want 401", method, rec.Code)
+		if node.promotions != 0 {
+			t.Errorf("%s %s promoted the node", c.wrong, c.path)
+		}
+		if rec := call(h, c.wrong, c.path, ""); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s without the token: status code = %d, want 401", c.wrong, c.path, rec.Code)
 		}
 	}
 }
@@ -152,13 +200,71 @@ func TestOnlyGETIsAllowed(t *testing.T) {
 // TestUnknownPathsAreNotFound : 404 with the token, 401 without: a caller without the
 // token cannot tell which paths exist.
 func TestUnknownPathsAreNotFound(t *testing.T) {
-	h := Handler(token, fixed(replica))
+	h := Handler(token, newReplica())
 	if rec := call(h, http.MethodGet, "/nothing-here", bearer(token)); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown path with the token: status code = %d, want 404", rec.Code)
 	}
-	for _, path := range []string{"/nothing-here", "/status"} {
+	for _, path := range []string{"/nothing-here", "/status", "/promote"} {
 		if rec := call(h, http.MethodGet, path, ""); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s without the token: status code = %d, want 401", path, rec.Code)
 		}
+	}
+}
+
+// TestPromoteMakesAPrimaryAndSaysSo : 200, JSON, the status read after the
+// promotion, and exactly one promotion.
+func TestPromoteMakesAPrimaryAndSaysSo(t *testing.T) {
+	node := newReplica()
+	rec := call(Handler(token, node), http.MethodPost, "/promote", bearer(token))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status code = %d, want 200\n%s", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	want := server.Status{Role: server.RolePrimary, FlushedLSN: replica.FlushedLSN}
+	if got := decodeStatus(t, rec); got != want {
+		t.Errorf("status = %+v, want %+v (the status after the promotion)", got, want)
+	}
+	if node.promotions != 1 {
+		t.Errorf("promotions = %d, want 1", node.promotions)
+	}
+}
+
+// TestPromoteOfAPrimaryIsAConflict : 409, also when the node wraps the error; the
+// status is not read.
+func TestPromoteOfAPrimaryIsAConflict(t *testing.T) {
+	for name, err := range map[string]error{
+		"plain":   server.ErrNotReplica,
+		"wrapped": fmt.Errorf("promote: %w", server.ErrNotReplica),
+	} {
+		t.Run(name, func(t *testing.T) {
+			node := &fakeNode{current: server.Status{Role: server.RolePrimary}, promoteErr: err}
+			rec := call(Handler(token, node), http.MethodPost, "/promote", bearer(token))
+			if rec.Code != http.StatusConflict {
+				t.Errorf("status code = %d, want 409", rec.Code)
+			}
+			if strings.TrimSpace(rec.Body.String()) == "" {
+				t.Error("the answer does not say why")
+			}
+			if node.statusReads != 0 {
+				t.Errorf("the status was read %d times after a failed promotion", node.statusReads)
+			}
+		})
+	}
+}
+
+// TestPromoteThatFailsIsAnErrorThatSaysWhy : 500, and the message of the error.
+func TestPromoteThatFailsIsAnErrorThatSaysWhy(t *testing.T) {
+	node := &fakeNode{current: replica, promoteErr: errors.New("recovery: page 12 is corrupt")}
+	rec := call(Handler(token, node), http.MethodPost, "/promote", bearer(token))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status code = %d, want 500", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "page 12 is corrupt") {
+		t.Errorf("the answer does not carry the error: %q", rec.Body)
+	}
+	if node.statusReads != 0 {
+		t.Errorf("the status was read %d times after a failed promotion", node.statusReads)
 	}
 }

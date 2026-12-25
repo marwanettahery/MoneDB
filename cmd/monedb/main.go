@@ -57,7 +57,7 @@ func startAdmin(ctx context.Context, logger *slog.Logger, srv *server.Server, ad
 	}
 	logger.Info("administration listening", "addr", ln.Addr().String())
 	go func() {
-		if err := health.Serve(ctx, ln, admin.Handler(token, srv.Status)); err != nil {
+		if err := health.Serve(ctx, ln, admin.Handler(token, srv)); err != nil {
 			logger.Error("administration stopped with error", "err", err)
 		}
 	}()

@@ -55,7 +55,8 @@ Every flag has an environment variable that gives its default (the flag wins whe
 | `-replica-of` | `MONEDB_REPLICA_OF` | replication address of the primary to follow (empty: this is a primary) |
 | `-admin-addr` | `MONEDB_ADMIN_ADDR` | HTTP address of the administration API (empty: disabled) |
 
-The administration API answers `GET /status` (role and log position), and every request must carry
+The administration API answers `GET /status` (role and log position) and `POST /promote` (makes a
+primary of a replica; 409 when the server is a primary already), and every request must carry
 `Authorization: Bearer <token>`. The token is read from `MONEDB_ADMIN_TOKEN` only, never from a flag,
 which would show in the list of processes; the server does not start with `-admin-addr` and no token.
 
