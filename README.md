@@ -53,6 +53,7 @@ Every flag has an environment variable that gives its default (the flag wins whe
 | `-checkpoint-interval` | `MONEDB_CHECKPOINT_INTERVAL` | time between two automatic checkpoints (default `30s`, `0` disables) |
 | `-replication-addr` | `MONEDB_REPLICATION_ADDR` | address on which replicas connect (empty: none can) |
 | `-replica-of` | `MONEDB_REPLICA_OF` | replication address of the primary to follow (empty: this is a primary) |
+| `-passive` | `MONEDB_PASSIVE` | wait for orders: read-only, follows nobody until it is promoted (`POST /promote`) |
 | `-admin-addr` | `MONEDB_ADMIN_ADDR` | HTTP address of the administration API (empty: disabled) |
 
 The administration API answers `GET /status` (role and log position) and `POST /promote` (makes a

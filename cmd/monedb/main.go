@@ -9,6 +9,7 @@
 //	-checkpoint-interval  MONEDB_CHECKPOINT_INTERVAL  time between two automatic checkpoints, e.g. 30s (0: none)
 //	-replication-addr  MONEDB_REPLICATION_ADDR  TCP address on which replicas connect (empty: none can)
 //	-replica-of  MONEDB_REPLICA_OF  replication address of the primary to follow (empty: this is a primary)
+//	-passive  MONEDB_PASSIVE  wait for orders: read-only, follows nobody until it is promoted (true or false)
 //	-admin-addr  MONEDB_ADMIN_ADDR  HTTP address of the administration API (empty: disabled)
 //
 // The administration API needs a token, which is only read from the environment
@@ -25,6 +26,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -80,6 +82,22 @@ func envDuration(key string, def time.Duration) time.Duration {
 	return d
 }
 
+// envBool returns the boolean in the environment variable key, or def when it is
+// empty or unset. A value that is not a boolean stops the program: a typo must
+// not silently start a primary where a passive server was wanted.
+func envBool(key string, def bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", key, err)
+		os.Exit(1)
+	}
+	return b
+}
+
 func main() {
 	addr := flag.String("addr", envOr("MONEDB_ADDR", "127.0.0.1:5433"), "TCP address to listen on")
 	dataDir := flag.String("data", envOr("MONEDB_DATA_DIR", "./data"), "directory where database files are stored")
@@ -92,6 +110,8 @@ func main() {
 		"TCP address on which replicas connect (empty: none can)")
 	replicaOf := flag.String("replica-of", envOr("MONEDB_REPLICA_OF", ""),
 		"replication address of the primary to follow (empty: this server is a primary)")
+	passive := flag.Bool("passive", envBool("MONEDB_PASSIVE", false),
+		"wait for orders: read-only, follows nobody until it is promoted")
 	adminAddr := flag.String("admin-addr", envOr("MONEDB_ADMIN_ADDR", ""),
 		"HTTP address of the administration API (empty: disabled); needs MONEDB_ADMIN_TOKEN")
 	flag.Parse()
@@ -138,6 +158,7 @@ func main() {
 		CheckpointInterval: *checkpointInterval,
 		ReplicationAddr:    *replicationAddr,
 		ReplicaOf:          *replicaOf,
+		Passive:            *passive,
 	}, logger)
 	if err != nil {
 		logger.Error("cannot open the database", "dir", *dataDir, "err", err)

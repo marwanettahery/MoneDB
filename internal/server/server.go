@@ -62,6 +62,12 @@ type Config struct {
 	// (see replica.go): read-only, with the log and the pages of the primary.
 	ReplicaOf string
 
+	// Passive makes the server wait for orders instead of choosing its role: a
+	// replica that follows nobody. It is read-only and applies its own log to its
+	// pages, but it opens no connection to any primary. Promote makes a primary of
+	// it. A server with ReplicaOf is a replica already: Passive adds nothing to it.
+	Passive bool
+
 	// ReconnectInterval is the time a replica waits before it connects again to
 	// its primary after it lost it. Zero means DefaultReconnectInterval.
 	ReconnectInterval time.Duration
@@ -122,6 +128,8 @@ type Server struct {
 //   - With Config.ReplicaOf the server is a replica: no recovery.Recover (the log
 //     must stay the primary's) and so no transaction manager, and an executor
 //     without one; the catalog is opened on the pages as they are.
+//   - With Config.Passive the server is a replica too, in the same way, that
+//     follows nobody (see Serve).
 func New(cfg Config, logger *slog.Logger) (*Server, error) {
 	dm, err := disk.Open(filepath.Join(cfg.DataDir, dbFileName))
 	if err != nil {
@@ -134,7 +142,7 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 	}
 	pool := buffer.New(dm, poolSize)
 	pool.SetLog(l)
-	isReplica := cfg.ReplicaOf != ""
+	isReplica := cfg.ReplicaOf != "" || cfg.Passive
 	// A replica must not recover: the undo would write in its log, which has to
 	// stay the primary's. It has no transaction manager either (see replica.go).
 	var txnManager *txn.Manager
@@ -243,6 +251,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 //     it returns: checkpointLoop; replication.Serve on the listener of the
 //     replicas, when there is one; and, for a replica, followLoop and replayLoop
 //     (with a context of their own, that ctx ends and that Promote cancels).
+//     followLoop only runs when there is a primary to follow (Config.ReplicaOf): a
+//     passive server runs replayLoop alone, and opens no connection.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	// When ctx is canceled, close the listener: this unblocks Accept below.
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -273,12 +283,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.replicaCancel = cancel
 		defer s.replicaWG.Wait()
 		defer cancel()
-		s.replicaWG.Add(1)
+		if s.cfg.ReplicaOf != "" {
+			s.replicaWG.Add(1)
+			go func() {
+				defer s.replicaWG.Done()
+				s.followLoop(rctx)
+			}()
+		}
 
-		go func() {
-			defer s.replicaWG.Done()
-			s.followLoop(rctx)
-		}()
 		s.replicaWG.Add(1)
 		go func() {
 			defer s.replicaWG.Done()
