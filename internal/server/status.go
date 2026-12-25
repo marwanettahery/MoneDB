@@ -18,7 +18,8 @@ type Status struct {
 	// it has received: the most advanced replica is the one with the largest.
 	FlushedLSN uint64 `json:"flushedLSN"`
 	// Following is the replication address of the primary that a replica follows
-	// (Config.ReplicaOf). It is empty, and left out of the JSON, for a primary.
+	// (Config.ReplicaOf, or the one of the last Follow). It is empty, and left out of
+	// the JSON, for a primary and for a replica that follows nobody.
 	Following string `json:"following,omitempty"`
 }
 
@@ -27,8 +28,10 @@ type Status struct {
 //   - Role is RoleReplica while the server is a replica (s.replica), RolePrimary
 //     otherwise, including a replica that was promoted (Promote);
 //   - FlushedLSN is s.log.FlushedLSN();
-//   - Following is Config.ReplicaOf for a replica, and empty for a primary, whether
-//     it always was one or was promoted (it follows nothing any more).
+//   - Following is the primary that the replica follows now (Config.ReplicaOf, or
+//     the address of the last Follow), empty for a replica that follows nobody, and
+//     empty for a primary, whether it always was one or was promoted (it follows
+//     nothing any more).
 //
 // It is safe for concurrent use and does not take s.mu: the status must stay
 // readable while a statement runs.
@@ -36,7 +39,9 @@ func (s *Server) Status() Status {
 	status := Status{FlushedLSN: uint64(s.log.FlushedLSN())}
 	if s.replica.Load() {
 		status.Role = RoleReplica
-		status.Following = s.cfg.ReplicaOf
+		s.followMu.Lock()
+		status.Following = s.followAddr
+		s.followMu.Unlock()
 	} else {
 		status.Role = RolePrimary
 	}

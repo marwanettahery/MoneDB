@@ -66,14 +66,22 @@ func (s *Server) ReplicationAddr() string {
 //
 // If a step fails the error is returned and the server stays a replica that
 // follows nothing. The command PROMOTE of the text protocol calls it (see execute).
+//
+// A Follow that runs at the same time must not start a loop that Promote would
+// not wait for: Promote holds s.followMu while it stops the loops, and it clears
+// s.followAddr (the promoted server follows nobody).
 func (s *Server) Promote() error {
 	if !s.replica.Load() {
 		return ErrNotReplica
 	}
+	s.followMu.Lock()
 	if s.replicaCancel != nil {
 		s.replicaCancel()
 		s.replicaWG.Wait()
 	}
+	s.followAddr = ""
+	s.followCancel, s.followDone = nil, nil
+	s.followMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.replica.Load() {
@@ -94,17 +102,18 @@ func (s *Server) Promote() error {
 }
 
 // followLoop keeps the log of the replica the same as the primary's until ctx is
-// canceled: replication.Follow on Config.ReplicaOf and, whenever it returns
+// canceled: replication.Follow on addr and, whenever it returns
 // (the primary is not there yet, or left), a wait of ReconnectInterval and a new
 // call, which resumes where the log ends. A Follow that returns because ctx ended
 // ends the loop; any other return is logged (logger.Warn) and retried.
-func (s *Server) followLoop(ctx context.Context) {
+func (s *Server) followLoop(ctx context.Context, addr string) {
+	s.logger.Info("replica: following", "primary", addr)
 	interval := s.cfg.ReconnectInterval
 	if interval == 0 {
 		interval = DefaultReconnectInterval
 	}
 	for ctx.Err() == nil {
-		err := replication.Follow(ctx, s.cfg.ReplicaOf, s.log)
+		err := replication.Follow(ctx, addr, s.log)
 		if ctx.Err() != nil {
 			return // a wanted stop
 		}
@@ -125,4 +134,77 @@ func (s *Server) replayLoop(ctx context.Context) {
 	if err := recovery.Replay(ctx, s.log, s.pool, wal.FirstLSN, &s.mu); err != nil {
 		s.logger.Error("replica: cannot apply the log", "err", err)
 	}
+}
+
+// ErrNoPrimaryAddress is returned by Follow when it is given no address.
+var ErrNoPrimaryAddress = errors.New("server: no primary address")
+
+// Follow makes the replica follow the primary whose replication address is addr,
+// from now on, without a restart. It is how an operator points a replica at the
+// primary that it has just chosen. It works on a replica that follows another
+// primary and on a passive one that follows nobody.
+//
+//   - It returns ErrNoPrimaryAddress for an empty addr, and ErrNotReplica for a
+//     server that is not a replica (a primary, or one that is being promoted or
+//     that stops); nothing changes in both cases.
+//   - When the replica follows addr already, it does nothing: the operator asks
+//     again at every pass, and the connection must not be dropped each time.
+//   - Otherwise followLoop on the old primary stops, and it is over when Follow
+//     goes on: no record of the old primary is appended after Follow returns.
+//     replayLoop is not touched: it keeps applying the log, which is the same up
+//     to where the two primaries part. Then followLoop starts on addr, and Status
+//     says that the replica follows addr.
+//   - Called before Serve, it only records addr: Serve starts the loop on it.
+//   - It is safe to call at any time, with Promote and Status in other goroutines.
+//
+// It returns as soon as the new loop is started, not when it is connected: the
+// primary may not be there yet, followLoop waits for it.
+func (s *Server) Follow(addr string) error {
+	if addr == "" {
+		return ErrNoPrimaryAddress
+	}
+	s.followMu.Lock()
+	defer s.followMu.Unlock()
+	if !s.replica.Load() || (s.replicaCtx != nil && s.replicaCtx.Err() != nil) {
+		return ErrNotReplica
+	}
+	if addr == s.followAddr {
+		return nil
+	}
+	s.stopFollowing()
+	s.followAddr = addr
+	if s.replicaCtx != nil {
+		s.startFollowing(addr)
+	}
+	return nil
+}
+
+// stopFollowing stops the followLoop that runs, if one does, and waits until it has
+// returned. The caller holds s.followMu. followLoop never takes it, so the wait
+// cannot lock up.
+func (s *Server) stopFollowing() {
+	if s.followCancel == nil {
+		return
+	}
+	s.followCancel()
+	<-s.followDone
+	s.followCancel, s.followDone = nil, nil
+}
+
+// startFollowing starts followLoop on addr, in a goroutine that s.replicaWG
+// waits for (so that Promote and the end of Serve wait for it too), with a context
+// of its own that stops it alone (stopFollowing) and that ends with
+// s.replicaCtx. The caller holds s.followMu, s.replicaCtx is set and no followLoop
+// runs.
+func (s *Server) startFollowing(addr string) {
+	ctx, cancel := context.WithCancel(s.replicaCtx)
+	done := make(chan struct{})
+	s.followCancel, s.followDone = cancel, done
+	s.replicaWG.Add(1)
+	go func() {
+		defer close(done)
+		defer cancel()
+		defer s.replicaWG.Done()
+		s.followLoop(ctx, addr)
+	}()
 }

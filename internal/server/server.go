@@ -97,6 +97,21 @@ type Server struct {
 	replicaCancel context.CancelFunc
 	// replicaWG waits for those two loops.
 	replicaWG sync.WaitGroup
+
+	// followMu guards replicaCtx and the fields below, and the start and the stop
+	// of followLoop. It is never held while s.mu is taken.
+	followMu sync.Mutex
+	// replicaCtx is the context of the loops of a replica (the one that
+	// replicaCancel ends); Serve sets it, and it is nil until then.
+	replicaCtx context.Context
+	// followAddr is the replication address of the primary that the replica
+	// follows, empty when it follows nobody. New sets it from Config.ReplicaOf;
+	// Follow changes it.
+	followAddr string
+	// followCancel stops the followLoop that runs, and is nil when none does;
+	// followDone is closed when that loop has returned.
+	followCancel context.CancelFunc
+	followDone   chan struct{}
 }
 
 // New opens the database stored in cfg.DataDir and returns a server for it.
@@ -177,6 +192,8 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 		log:    l,
 		txns:   txnManager,
 		exec:   executor.New(cat, txnManager),
+
+		followAddr: cfg.ReplicaOf,
 	}
 	s.replica.Store(isReplica)
 	if cfg.ReplicationAddr != "" {
@@ -251,8 +268,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 //     it returns: checkpointLoop; replication.Serve on the listener of the
 //     replicas, when there is one; and, for a replica, followLoop and replayLoop
 //     (with a context of their own, that ctx ends and that Promote cancels).
-//     followLoop only runs when there is a primary to follow (Config.ReplicaOf): a
-//     passive server runs replayLoop alone, and opens no connection.
+//     followLoop only runs when there is a primary to follow (s.followAddr, which
+//     is Config.ReplicaOf until Follow changes it): a passive server runs
+//     replayLoop alone, and opens no connection. Serve sets s.replicaCtx, and
+//     starts followLoop with startFollowing, under s.followMu: Follow does the
+//     same later, and a Follow that came before Serve has already set the address.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	// When ctx is canceled, close the listener: this unblocks Accept below.
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -283,13 +303,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.replicaCancel = cancel
 		defer s.replicaWG.Wait()
 		defer cancel()
-		if s.cfg.ReplicaOf != "" {
-			s.replicaWG.Add(1)
-			go func() {
-				defer s.replicaWG.Done()
-				s.followLoop(rctx)
-			}()
+		s.followMu.Lock()
+		s.replicaCtx = rctx
+		if s.followAddr != "" {
+			s.startFollowing(s.followAddr)
 		}
+		s.followMu.Unlock()
 
 		s.replicaWG.Add(1)
 		go func() {
