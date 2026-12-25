@@ -53,6 +53,11 @@ Every flag has an environment variable that gives its default (the flag wins whe
 | `-checkpoint-interval` | `MONEDB_CHECKPOINT_INTERVAL` | time between two automatic checkpoints (default `30s`, `0` disables) |
 | `-replication-addr` | `MONEDB_REPLICATION_ADDR` | address on which replicas connect (empty: none can) |
 | `-replica-of` | `MONEDB_REPLICA_OF` | replication address of the primary to follow (empty: this is a primary) |
+| `-admin-addr` | `MONEDB_ADMIN_ADDR` | HTTP address of the administration API (empty: disabled) |
+
+The administration API answers `GET /status` (role and log position), and every request must carry
+`Authorization: Bearer <token>`. The token is read from `MONEDB_ADMIN_TOKEN` only, never from a flag,
+which would show in the list of processes; the server does not start with `-admin-addr` and no token.
 
 ## Replication
 
@@ -106,8 +111,9 @@ This is a learning project, not a production database.
 - No online rollback: a statement that fails halfway keeps its changes until the next
   start, where recovery undoes them.
 - The old segments of the write-ahead log are never removed, so the log only grows.
-- **No authentication**: the client port and the replication port, which streams the whole
-  log, are open to anyone who can reach them. Bind them to a loopback or private address.
+- **No authentication** on the client port and on the replication port, which streams the whole
+  log: they are open to anyone who can reach them. Bind them to a loopback or private address.
+  Only the administration API requires a token.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the plan.
 

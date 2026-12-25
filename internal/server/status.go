@@ -1,0 +1,44 @@
+package server
+
+// The roles that a server reports in its Status.
+const (
+	// RolePrimary is a server that accepts writes.
+	RolePrimary = "primary"
+	// RoleReplica is a read-only server that follows a primary.
+	RoleReplica = "replica"
+)
+
+// Status is what a server says about itself: the role it plays and how far its log
+// goes. An operator reads it to decide which replica to promote.
+type Status struct {
+	// Role is RolePrimary or RoleReplica.
+	Role string `json:"role"`
+	// FlushedLSN is the LSN up to which the log of the server is durable
+	// (wal.Log.FlushedLSN). For a replica it is how much of the log of its primary
+	// it has received: the most advanced replica is the one with the largest.
+	FlushedLSN uint64 `json:"flushedLSN"`
+	// Following is the replication address of the primary that a replica follows
+	// (Config.ReplicaOf). It is empty, and left out of the JSON, for a primary.
+	Following string `json:"following,omitempty"`
+}
+
+// Status returns the status of the server. It is read at every call, never kept:
+//
+//   - Role is RoleReplica while the server is a replica (s.replica), RolePrimary
+//     otherwise, including a replica that was promoted (Promote);
+//   - FlushedLSN is s.log.FlushedLSN();
+//   - Following is Config.ReplicaOf for a replica, and empty for a primary, whether
+//     it always was one or was promoted (it follows nothing any more).
+//
+// It is safe for concurrent use and does not take s.mu: the status must stay
+// readable while a statement runs.
+func (s *Server) Status() Status {
+	status := Status{FlushedLSN: uint64(s.log.FlushedLSN())}
+	if s.replica.Load() {
+		status.Role = RoleReplica
+		status.Following = s.cfg.ReplicaOf
+	} else {
+		status.Role = RolePrimary
+	}
+	return status
+}

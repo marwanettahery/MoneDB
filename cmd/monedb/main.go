@@ -9,6 +9,11 @@
 //	-checkpoint-interval  MONEDB_CHECKPOINT_INTERVAL  time between two automatic checkpoints, e.g. 30s (0: none)
 //	-replication-addr  MONEDB_REPLICATION_ADDR  TCP address on which replicas connect (empty: none can)
 //	-replica-of  MONEDB_REPLICA_OF  replication address of the primary to follow (empty: this is a primary)
+//	-admin-addr  MONEDB_ADMIN_ADDR  HTTP address of the administration API (empty: disabled)
+//
+// The administration API needs a token, which is only read from the environment
+// (MONEDB_ADMIN_TOKEN), never from a flag: a flag would show in the list of the
+// processes. The server does not start with -admin-addr and no token.
 package main
 
 import (
@@ -23,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/marwanettahery/MoneDB/internal/admin"
 	"github.com/marwanettahery/MoneDB/internal/health"
 	"github.com/marwanettahery/MoneDB/internal/server"
 )
@@ -37,6 +43,25 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// startAdmin listens on addr and serves the administration API of srv in the
+// background, until ctx is canceled. Every request must carry the token. It
+// returns the error of the listening, so that the caller can stop before it serves
+// anyone.
+func startAdmin(ctx context.Context, logger *slog.Logger, srv *server.Server, addr, token string) error {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	logger.Info("administration listening", "addr", ln.Addr().String())
+	go func() {
+		if err := health.Serve(ctx, ln, admin.Handler(token, srv.Status)); err != nil {
+			logger.Error("administration stopped with error", "err", err)
+		}
+	}()
+	return nil
 }
 
 // envDuration returns the duration in the environment variable key, or def when
@@ -67,9 +92,18 @@ func main() {
 		"TCP address on which replicas connect (empty: none can)")
 	replicaOf := flag.String("replica-of", envOr("MONEDB_REPLICA_OF", ""),
 		"replication address of the primary to follow (empty: this server is a primary)")
+	adminAddr := flag.String("admin-addr", envOr("MONEDB_ADMIN_ADDR", ""),
+		"HTTP address of the administration API (empty: disabled); needs MONEDB_ADMIN_TOKEN")
 	flag.Parse()
+	adminToken := os.Getenv("MONEDB_ADMIN_TOKEN")
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+
+	// Checked first: an administration API without a token would be open to anyone.
+	if *adminAddr != "" && adminToken == "" {
+		logger.Error("the administration API needs a token: set MONEDB_ADMIN_TOKEN", "addr", *adminAddr)
+		os.Exit(1)
+	}
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		logger.Error("cannot create data directory", "dir", *dataDir, "err", err)
@@ -109,6 +143,15 @@ func main() {
 		logger.Error("cannot open the database", "dir", *dataDir, "err", err)
 		stop()
 		os.Exit(1) //nolint:gocritic // stop() is called explicitly above
+	}
+
+	if *adminAddr != "" {
+		if err := startAdmin(ctx, logger, srv, *adminAddr, adminToken); err != nil {
+			logger.Error("cannot listen for the administration", "addr", *adminAddr, "err", err)
+			_ = srv.Close() // the database is open: do not leave its files without a clean close
+			stop()
+			os.Exit(1) //nolint:gocritic // stop() is called explicitly above
+		}
 	}
 
 	// Ready from here; not ready again as soon as the shutdown starts, so that
