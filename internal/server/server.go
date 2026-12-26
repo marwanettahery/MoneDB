@@ -98,6 +98,12 @@ type Server struct {
 	// replicaWG waits for those two loops.
 	replicaWG sync.WaitGroup
 
+	// fenced is true once Fence was called: the server refuses every statement but
+	// a SELECT, takes no checkpoint and cannot be promoted. It is set under s.mu, so
+	// that no statement runs when it is set, and it is never cleared: a fenced server
+	// is replaced by a passive one, not brought back (see Fence).
+	fenced atomic.Bool
+
 	// followMu guards replicaCtx and the fields below, and the start and the stop
 	// of followLoop. It is never held while s.mu is taken.
 	followMu sync.Mutex
@@ -216,10 +222,14 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 // meantime. The statements that arrive wait for it.
 //
 // It returns the error of the checkpoint. The database is the same after an
-// error: nothing is lost, the previous checkpoint (if any) is still the last.
+// error: nothing is lost, the previous checkpoint (if any) is still the last. A
+// fenced server takes none (ErrFenced): a checkpoint writes in the log.
 func (s *Server) Checkpoint() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fenced.Load() {
+		return ErrFenced
+	}
 	_, err := recovery.Checkpoint(s.log, s.pool, s.txns)
 	return err
 }
@@ -375,6 +385,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 //   - On a replica, under s.mu: anything but a SELECT is refused with "ERROR:
 //     read-only replica: only SELECT is allowed", and a SELECT runs on a catalog
 //     opened again from the pages (the executor is replaced).
+//   - On a fenced server (see Fence), under s.mu: anything but a SELECT is refused
+//     with "ERROR: fenced: only SELECT is allowed". A SELECT leaves nothing in the
+//     log, so the log of a fenced server does not move.
 func (s *Server) execute(query string) string {
 	if strings.EqualFold(strings.TrimSpace(query), "PROMOTE") {
 		if err := s.Promote(); err != nil {
@@ -388,6 +401,11 @@ func (s *Server) execute(query string) string {
 	stmt, err := parser.Parse(query)
 	if err != nil {
 		return "ERROR: " + err.Error()
+	}
+	if s.fenced.Load() {
+		if _, ok := stmt.(*ast.SelectStmt); !ok {
+			return "ERROR: fenced: only SELECT is allowed"
+		}
 	}
 	if s.replica.Load() {
 		if _, ok := stmt.(*ast.SelectStmt); !ok {

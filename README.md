@@ -58,7 +58,9 @@ Every flag has an environment variable that gives its default (the flag wins whe
 
 The administration API answers `GET /status` (role and log position), `POST /promote` (makes a
 primary of a replica; 409 when the server is a primary already) and `POST /follow` (makes a replica
-follow another primary, `{"primary": "host:5434"}`; 409 when the server is not a replica), and every
+follow another primary, `{"primary": "host:5434"}`; 409 when the server is not a replica) and
+`POST /fence` (the server refuses every write, for good: it is how an old primary is stopped before another
+one is promoted; restart it with `-passive` to use it again), and every
 request must carry `Authorization: Bearer <token>`. The token is read from `MONEDB_ADMIN_TOKEN` only, never from a flag,
 which would show in the list of processes; the server does not start with `-admin-addr` and no token.
 

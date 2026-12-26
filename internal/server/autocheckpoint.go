@@ -36,6 +36,9 @@ func (s *Server) checkpointLoop(ctx context.Context) {
 			if s.replica.Load() {
 				continue // a checkpoint writes in the log, which is the primary's
 			}
+			if s.fenced.Load() {
+				continue // a fenced server writes nothing in its log
+			}
 			if lastLSN == s.log.EndLSN() {
 				continue // no log growth, skip checkpoint
 			}

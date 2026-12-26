@@ -20,6 +20,9 @@ const DefaultReconnectInterval = time.Second
 // ErrNotReplica is returned by Promote on a server that is not a replica.
 var ErrNotReplica = errors.New("server: not a replica")
 
+// ErrFenced is returned by Promote and Checkpoint on a fenced server (see Fence).
+var ErrFenced = errors.New("server: fenced")
+
 // A replica (Config.ReplicaOf) is a server that follows a primary:
 //
 //   - New does not run recovery.Recover: its undo would write in the log, and the
@@ -74,6 +77,9 @@ func (s *Server) Promote() error {
 	if !s.replica.Load() {
 		return ErrNotReplica
 	}
+	if s.fenced.Load() {
+		return ErrFenced
+	}
 	s.followMu.Lock()
 	if s.replicaCancel != nil {
 		s.replicaCancel()
@@ -86,6 +92,9 @@ func (s *Server) Promote() error {
 	defer s.mu.Unlock()
 	if !s.replica.Load() {
 		return ErrNotReplica // another PROMOTE won while this one was waiting
+	}
+	if s.fenced.Load() {
+		return ErrFenced // a Fence came while the loops were stopped
 	}
 	stats, err := recovery.Recover(s.log, s.pool)
 	if err != nil {

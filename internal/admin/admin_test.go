@@ -24,8 +24,10 @@ type fakeNode struct {
 	current     server.Status
 	promoteErr  error
 	followErr   error
+	fenceErr    error
 	statusReads int
 	promotions  int
+	fences      int
 	follows     []string
 }
 
@@ -41,6 +43,15 @@ func (n *fakeNode) Promote() error {
 	}
 	n.current.Role = server.RolePrimary
 	n.current.Following = ""
+	return nil
+}
+
+func (n *fakeNode) Fence() error {
+	n.fences++
+	if n.fenceErr != nil {
+		return n.fenceErr
+	}
+	n.current.Fenced = true
 	return nil
 }
 
@@ -153,6 +164,7 @@ func TestRequestsWithoutTheTokenAreRefused(t *testing.T) {
 		{http.MethodGet, "/status", ""},
 		{http.MethodPost, "/promote", ""},
 		{http.MethodPost, "/follow", `{"primary":"primary-1:5434"}`},
+		{http.MethodPost, "/fence", ""},
 	}
 	for name, header := range cases {
 		for _, req := range requests {
@@ -165,9 +177,9 @@ func TestRequestsWithoutTheTokenAreRefused(t *testing.T) {
 				if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
 					t.Errorf("WWW-Authenticate = %q, want Bearer", got)
 				}
-				if node.statusReads != 0 || node.promotions != 0 || len(node.follows) != 0 {
-					t.Errorf("a refused request touched the node: %d reads, %d promotions, %d follows",
-						node.statusReads, node.promotions, len(node.follows))
+				if node.statusReads != 0 || node.promotions != 0 || node.fences != 0 || len(node.follows) != 0 {
+					t.Errorf("a refused request touched the node: %d reads, %d promotions, %d fences, %d follows",
+						node.statusReads, node.promotions, node.fences, len(node.follows))
 				}
 				if strings.Contains(rec.Body.String(), "flushedLSN") || strings.Contains(rec.Body.String(), "primary-0") {
 					t.Errorf("the answer leaks the status: %s", rec.Body)
@@ -187,15 +199,16 @@ func TestWithoutAConfiguredTokenNothingIsServed(t *testing.T) {
 			{http.MethodGet, "/status", ""},
 			{http.MethodPost, "/promote", ""},
 			{http.MethodPost, "/follow", `{"primary":"primary-1:5434"}`},
+			{http.MethodPost, "/fence", ""},
 		} {
 			if rec := callWith(h, req[0], req[1], header, req[2]); rec.Code != http.StatusUnauthorized {
 				t.Errorf("%s %s with header %q: status code = %d, want 401", req[0], req[1], header, rec.Code)
 			}
 		}
 	}
-	if node.promotions != 0 || len(node.follows) != 0 {
-		t.Errorf("the node was given orders by requests without a valid token: %d promotions, %d follows",
-			node.promotions, len(node.follows))
+	if node.promotions != 0 || node.fences != 0 || len(node.follows) != 0 {
+		t.Errorf("the node was given orders by requests without a valid token: %d promotions, %d fences, %d follows",
+			node.promotions, node.fences, len(node.follows))
 	}
 }
 
@@ -209,6 +222,8 @@ func TestOnlyTheRightMethodIsAllowed(t *testing.T) {
 		{"/promote", http.MethodPost, http.MethodPut},
 		{"/follow", http.MethodPost, http.MethodGet},
 		{"/follow", http.MethodPost, http.MethodPut},
+		{"/fence", http.MethodPost, http.MethodGet},
+		{"/fence", http.MethodPost, http.MethodDelete},
 	}
 	for _, c := range cases {
 		node := newReplica()
@@ -220,7 +235,7 @@ func TestOnlyTheRightMethodIsAllowed(t *testing.T) {
 		if allow := rec.Header().Get("Allow"); !strings.Contains(allow, c.allowed) {
 			t.Errorf("%s %s: Allow = %q, want %s", c.wrong, c.path, allow, c.allowed)
 		}
-		if node.promotions != 0 || len(node.follows) != 0 {
+		if node.promotions != 0 || node.fences != 0 || len(node.follows) != 0 {
 			t.Errorf("%s %s gave the node an order", c.wrong, c.path)
 		}
 		if rec := call(h, c.wrong, c.path, ""); rec.Code != http.StatusUnauthorized {
@@ -236,7 +251,7 @@ func TestUnknownPathsAreNotFound(t *testing.T) {
 	if rec := call(h, http.MethodGet, "/nothing-here", bearer(token)); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown path with the token: status code = %d, want 404", rec.Code)
 	}
-	for _, path := range []string{"/nothing-here", "/status", "/promote", "/follow"} {
+	for _, path := range []string{"/nothing-here", "/status", "/promote", "/follow", "/fence"} {
 		if rec := call(h, http.MethodGet, path, ""); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s without the token: status code = %d, want 401", path, rec.Code)
 		}
@@ -403,5 +418,51 @@ func TestFollowWithTheAddressRefusedByTheNodeIsABadRequest(t *testing.T) {
 	rec := callWith(Handler(token, node), http.MethodPost, "/follow", bearer(token), followBody(newPrimary))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status code = %d, want 400", rec.Code)
+	}
+}
+
+// TestFenceSuspendsTheNodeAndSaysSo : 200, JSON, the status read after the order
+// (it says "fenced"), and exactly one order.
+func TestFenceSuspendsTheNodeAndSaysSo(t *testing.T) {
+	node := &fakeNode{current: server.Status{Role: server.RolePrimary, FlushedLSN: 7}}
+	rec := call(Handler(token, node), http.MethodPost, "/fence", bearer(token))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status code = %d, want 200\n%s", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	want := server.Status{Role: server.RolePrimary, FlushedLSN: 7, Fenced: true}
+	if got := decodeStatus(t, rec); got != want {
+		t.Errorf("status = %+v, want %+v (the status after the order)", got, want)
+	}
+	if node.fences != 1 {
+		t.Errorf("fences = %d, want 1", node.fences)
+	}
+}
+
+// TestFenceThatFailsIsAnErrorThatSaysWhy : 500, and the message of the error; the
+// status is not read.
+func TestFenceThatFailsIsAnErrorThatSaysWhy(t *testing.T) {
+	node := &fakeNode{current: replica, fenceErr: errors.New("fence: the disk is gone")}
+	rec := call(Handler(token, node), http.MethodPost, "/fence", bearer(token))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status code = %d, want 500", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "the disk is gone") {
+		t.Errorf("the answer does not carry the error: %q", rec.Body)
+	}
+	if node.statusReads != 0 {
+		t.Errorf("the status was read %d times after a failed order", node.statusReads)
+	}
+}
+
+// TestPromoteOfAFencedServerIsAConflict : a node that was fenced is in a state
+// that refuses the order, which is not a failure.
+func TestPromoteOfAFencedServerIsAConflict(t *testing.T) {
+	node := &fakeNode{current: replica, promoteErr: fmt.Errorf("promote: %w", server.ErrFenced)}
+	rec := call(Handler(token, node), http.MethodPost, "/promote", bearer(token))
+	if rec.Code != http.StatusConflict {
+		t.Errorf("status code = %d, want 409", rec.Code)
 	}
 }

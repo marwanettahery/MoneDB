@@ -7,7 +7,7 @@
 //
 //	Authorization: Bearer <token>
 //
-// It answers GET /status, POST /promote and POST /follow.
+// It answers GET /status, POST /promote, POST /follow and POST /fence.
 package admin
 
 import (
@@ -31,6 +31,8 @@ type Node interface {
 	// of a server (see server.Server.Follow). It returns server.ErrNotReplica for a
 	// node that is not a replica and server.ErrNoPrimaryAddress for an empty addr.
 	Follow(addr string) error
+	// Fence makes the node refuse every write, for good (see server.Server.Fence).
+	Fence() error
 }
 
 var _ Node = (*server.Server)(nil)
@@ -50,16 +52,18 @@ var _ Node = (*server.Server)(nil)
 //   - GET /status answers 200 with node.Status() as JSON (Content-Type
 //     application/json): {"role": ..., "flushedLSN": ..., "following": ...}. It is
 //     read at every request.
-//   - POST /promote is handled by handlePromote, and POST /follow by handleFollow.
+//   - POST /promote and POST /fence are orders without a body (handleOrder), and
+//     POST /follow is handled by handleFollow.
 //   - Any other method on a path that exists answers 405 with the Allow header of
-//     that path ("GET" for /status, "POST" for /promote and /follow); any other
-//     path answers 404 (once the token has been checked).
+//     that path ("GET" for /status, "POST" for the others); any other path answers
+//     404 (once the token has been checked).
 func Handler(token string, node Node) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		writeStatus(w, node)
 	})
-	mux.HandleFunc("POST /promote", handlePromote(node))
+	mux.HandleFunc("POST /promote", handleOrder(node, node.Promote))
+	mux.HandleFunc("POST /fence", handleOrder(node, node.Fence))
 	mux.HandleFunc("POST /follow", handleFollow(node))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expected := "Bearer " + token
@@ -78,18 +82,17 @@ func Handler(token string, node Node) http.Handler {
 	})
 }
 
-// handlePromote returns the handler of POST /promote: it asks node to promote
-// itself, once per request, and says how it went.
+// handleOrder returns the handler of an order that takes no body (POST /promote,
+// POST /fence): it gives the order to node, once per request, and says how it went.
 //
-//   - When node.Promote returns nil: 200, with node.Status() as JSON (Content-Type
-//     application/json), read after the promotion so that it says "primary" and
-//     follows nobody.
-//   - When it returns an error: the answer of writeOrderError (409 when the node is
-//     a primary already, 500 otherwise).
-//   - node.Status() is not read when the promotion failed.
-func handlePromote(node Node) http.HandlerFunc {
+//   - When order returns nil: 200, with node.Status() as JSON (Content-Type
+//     application/json), read after the order so that it shows its effect (a
+//     primary that follows nobody, a server that is fenced).
+//   - When it returns an error: the answer of writeOrderError.
+//   - node.Status() is not read when the order failed.
+func handleOrder(node Node, order func() error) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
-		if err := node.Promote(); err != nil {
+		if err := order(); err != nil {
 			writeOrderError(w, err)
 			return
 		}
@@ -149,15 +152,16 @@ func handleFollow(node Node) http.HandlerFunc {
 // writeOrderError answers an order that the node refused or could not do. The
 // caller is authenticated, so the answer says why in its body.
 //
-//   - server.ErrNotReplica (errors.Is: the node may wrap it): 409 Conflict. The
-//     node is not a replica; the operator can tell that apart from a failure, and
-//     does not need to retry.
+//   - server.ErrNotReplica or server.ErrFenced (errors.Is: the node may wrap
+//     them): 409 Conflict. The node is not in a state where it can do what is
+//     asked; the operator can tell that apart from a failure, and does not need to
+//     retry.
 //   - server.ErrNoPrimaryAddress (errors.Is): 400 Bad Request.
 //   - Any other error: 500.
 func writeOrderError(w http.ResponseWriter, err error) {
 	code := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, server.ErrNotReplica):
+	case errors.Is(err, server.ErrNotReplica), errors.Is(err, server.ErrFenced):
 		code = http.StatusConflict
 	case errors.Is(err, server.ErrNoPrimaryAddress):
 		code = http.StatusBadRequest

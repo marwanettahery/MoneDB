@@ -21,6 +21,9 @@ type Status struct {
 	// (Config.ReplicaOf, or the one of the last Follow). It is empty, and left out of
 	// the JSON, for a primary and for a replica that follows nobody.
 	Following string `json:"following,omitempty"`
+	// Fenced is true when the server was fenced (Fence): it refuses every write and
+	// cannot be promoted. Left out of the JSON when it is false.
+	Fenced bool `json:"fenced,omitempty"`
 }
 
 // Status returns the status of the server. It is read at every call, never kept:
@@ -31,12 +34,13 @@ type Status struct {
 //   - Following is the primary that the replica follows now (Config.ReplicaOf, or
 //     the address of the last Follow), empty for a replica that follows nobody, and
 //     empty for a primary, whether it always was one or was promoted (it follows
-//     nothing any more).
+//     nothing any more);
+//   - Fenced is true once Fence was called, whatever the role.
 //
 // It is safe for concurrent use and does not take s.mu: the status must stay
 // readable while a statement runs.
 func (s *Server) Status() Status {
-	status := Status{FlushedLSN: uint64(s.log.FlushedLSN())}
+	status := Status{FlushedLSN: uint64(s.log.FlushedLSN()), Fenced: s.fenced.Load()}
 	if s.replica.Load() {
 		status.Role = RoleReplica
 		s.followMu.Lock()
