@@ -17,12 +17,16 @@ const token = "s3cret-token"
 var replica = server.Status{Role: server.RoleReplica, FlushedLSN: 4242, Following: "primary-0:5434"}
 
 // fakeNode is a Node that counts what it is asked. Promote fails with promoteErr
-// when it is set; otherwise it makes the node a primary that follows nobody.
+// when it is set; otherwise it makes the node a primary that follows nobody. Follow
+// fails with followErr when it is set, refuses an empty address as the server
+// does; otherwise it makes the node follow addr.
 type fakeNode struct {
 	current     server.Status
 	promoteErr  error
+	followErr   error
 	statusReads int
 	promotions  int
+	follows     []string
 }
 
 func (n *fakeNode) Status() server.Status {
@@ -40,12 +44,29 @@ func (n *fakeNode) Promote() error {
 	return nil
 }
 
+func (n *fakeNode) Follow(addr string) error {
+	n.follows = append(n.follows, addr)
+	if addr == "" {
+		return server.ErrNoPrimaryAddress
+	}
+	if n.followErr != nil {
+		return n.followErr
+	}
+	n.current.Following = addr
+	return nil
+}
+
 func newReplica() *fakeNode { return &fakeNode{current: replica} }
 
 // call sends one request to h. A non-empty authorization is sent as the
 // Authorization header.
 func call(h http.Handler, method, path, authorization string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, path, nil)
+	return callWith(h, method, path, authorization, "")
+}
+
+// callWith is call with a body.
+func callWith(h http.Handler, method, path, authorization, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if authorization != "" {
 		req.Header.Set("Authorization", authorization)
 	}
@@ -128,21 +149,25 @@ func TestRequestsWithoutTheTokenAreRefused(t *testing.T) {
 		"another scheme":           "Basic " + token,
 		"Bearer and nothing after": "Bearer ",
 	}
-	requests := [][2]string{{http.MethodGet, "/status"}, {http.MethodPost, "/promote"}}
+	requests := [][3]string{
+		{http.MethodGet, "/status", ""},
+		{http.MethodPost, "/promote", ""},
+		{http.MethodPost, "/follow", `{"primary":"primary-1:5434"}`},
+	}
 	for name, header := range cases {
 		for _, req := range requests {
 			t.Run(name+" "+req[1], func(t *testing.T) {
 				node := newReplica()
-				rec := call(Handler(token, node), req[0], req[1], header)
+				rec := callWith(Handler(token, node), req[0], req[1], header, req[2])
 				if rec.Code != http.StatusUnauthorized {
 					t.Errorf("status code = %d, want 401", rec.Code)
 				}
 				if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
 					t.Errorf("WWW-Authenticate = %q, want Bearer", got)
 				}
-				if node.statusReads != 0 || node.promotions != 0 {
-					t.Errorf("a refused request touched the node: %d reads, %d promotions",
-						node.statusReads, node.promotions)
+				if node.statusReads != 0 || node.promotions != 0 || len(node.follows) != 0 {
+					t.Errorf("a refused request touched the node: %d reads, %d promotions, %d follows",
+						node.statusReads, node.promotions, len(node.follows))
 				}
 				if strings.Contains(rec.Body.String(), "flushedLSN") || strings.Contains(rec.Body.String(), "primary-0") {
 					t.Errorf("the answer leaks the status: %s", rec.Body)
@@ -158,14 +183,19 @@ func TestWithoutAConfiguredTokenNothingIsServed(t *testing.T) {
 	node := newReplica()
 	h := Handler("", node)
 	for _, header := range []string{"", "Bearer ", "Bearer", bearer("anything")} {
-		for _, req := range [][2]string{{http.MethodGet, "/status"}, {http.MethodPost, "/promote"}} {
-			if rec := call(h, req[0], req[1], header); rec.Code != http.StatusUnauthorized {
+		for _, req := range [][3]string{
+			{http.MethodGet, "/status", ""},
+			{http.MethodPost, "/promote", ""},
+			{http.MethodPost, "/follow", `{"primary":"primary-1:5434"}`},
+		} {
+			if rec := callWith(h, req[0], req[1], header, req[2]); rec.Code != http.StatusUnauthorized {
 				t.Errorf("%s %s with header %q: status code = %d, want 401", req[0], req[1], header, rec.Code)
 			}
 		}
 	}
-	if node.promotions != 0 {
-		t.Errorf("the node was promoted %d times by requests without a valid token", node.promotions)
+	if node.promotions != 0 || len(node.follows) != 0 {
+		t.Errorf("the node was given orders by requests without a valid token: %d promotions, %d follows",
+			node.promotions, len(node.follows))
 	}
 }
 
@@ -177,6 +207,8 @@ func TestOnlyTheRightMethodIsAllowed(t *testing.T) {
 		{"/status", http.MethodGet, http.MethodDelete},
 		{"/promote", http.MethodPost, http.MethodGet},
 		{"/promote", http.MethodPost, http.MethodPut},
+		{"/follow", http.MethodPost, http.MethodGet},
+		{"/follow", http.MethodPost, http.MethodPut},
 	}
 	for _, c := range cases {
 		node := newReplica()
@@ -188,8 +220,8 @@ func TestOnlyTheRightMethodIsAllowed(t *testing.T) {
 		if allow := rec.Header().Get("Allow"); !strings.Contains(allow, c.allowed) {
 			t.Errorf("%s %s: Allow = %q, want %s", c.wrong, c.path, allow, c.allowed)
 		}
-		if node.promotions != 0 {
-			t.Errorf("%s %s promoted the node", c.wrong, c.path)
+		if node.promotions != 0 || len(node.follows) != 0 {
+			t.Errorf("%s %s gave the node an order", c.wrong, c.path)
 		}
 		if rec := call(h, c.wrong, c.path, ""); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s without the token: status code = %d, want 401", c.wrong, c.path, rec.Code)
@@ -204,7 +236,7 @@ func TestUnknownPathsAreNotFound(t *testing.T) {
 	if rec := call(h, http.MethodGet, "/nothing-here", bearer(token)); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown path with the token: status code = %d, want 404", rec.Code)
 	}
-	for _, path := range []string{"/nothing-here", "/status", "/promote"} {
+	for _, path := range []string{"/nothing-here", "/status", "/promote", "/follow"} {
 		if rec := call(h, http.MethodGet, path, ""); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s without the token: status code = %d, want 401", path, rec.Code)
 		}
@@ -266,5 +298,110 @@ func TestPromoteThatFailsIsAnErrorThatSaysWhy(t *testing.T) {
 	}
 	if node.statusReads != 0 {
 		t.Errorf("the status was read %d times after a failed promotion", node.statusReads)
+	}
+}
+
+const newPrimary = "primary-1:5434"
+
+func followBody(primary string) string { return `{"primary":"` + primary + `"}` }
+
+// TestFollowPointsTheReplicaAtAnotherPrimary : 200, JSON, the status read after
+// the order, and exactly one order with the address that the body names.
+func TestFollowPointsTheReplicaAtAnotherPrimary(t *testing.T) {
+	node := newReplica()
+	rec := callWith(Handler(token, node), http.MethodPost, "/follow", bearer(token), followBody(newPrimary))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status code = %d, want 200\n%s", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	want := server.Status{Role: server.RoleReplica, FlushedLSN: replica.FlushedLSN, Following: newPrimary}
+	if got := decodeStatus(t, rec); got != want {
+		t.Errorf("status = %+v, want %+v (the status after the order)", got, want)
+	}
+	if len(node.follows) != 1 || node.follows[0] != newPrimary {
+		t.Errorf("follows = %v, want exactly [%s]", node.follows, newPrimary)
+	}
+}
+
+// TestFollowRefusesABodyThatIsNotAnAddress : 400 with a reason, and the node is
+// not told anything: whatever is not exactly what was asked must not move a
+// replica.
+func TestFollowRefusesABodyThatIsNotAnAddress(t *testing.T) {
+	cases := map[string]string{
+		"no body":          "",
+		"not JSON":         "primary-1:5434",
+		"a JSON string":    `"primary-1:5434"`,
+		"no primary":       `{}`,
+		"empty primary":    `{"primary":""}`,
+		"primary a number": `{"primary":5434}`,
+		"a typo":           `{"primry":"primary-1:5434"}`,
+		"another field":    `{"primary":"primary-1:5434","force":true}`,
+		"two objects":      `{"primary":"primary-1:5434"}{"primary":"primary-2:5434"}`,
+		"too long":         `{"primary":"` + strings.Repeat("a", 2048) + `"}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			node := newReplica()
+			rec := callWith(Handler(token, node), http.MethodPost, "/follow", bearer(token), body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status code = %d, want 400", rec.Code)
+			}
+			if strings.TrimSpace(rec.Body.String()) == "" {
+				t.Error("the answer does not say why")
+			}
+			if len(node.follows) != 0 {
+				t.Errorf("the node was told to follow %v", node.follows)
+			}
+		})
+	}
+}
+
+// TestFollowOfAPrimaryIsAConflict : 409, also when the node wraps the error; the
+// status is not read.
+func TestFollowOfAPrimaryIsAConflict(t *testing.T) {
+	for name, err := range map[string]error{
+		"plain":   server.ErrNotReplica,
+		"wrapped": fmt.Errorf("follow: %w", server.ErrNotReplica),
+	} {
+		t.Run(name, func(t *testing.T) {
+			node := &fakeNode{current: server.Status{Role: server.RolePrimary}, followErr: err}
+			rec := callWith(Handler(token, node), http.MethodPost, "/follow", bearer(token), followBody(newPrimary))
+			if rec.Code != http.StatusConflict {
+				t.Errorf("status code = %d, want 409", rec.Code)
+			}
+			if strings.TrimSpace(rec.Body.String()) == "" {
+				t.Error("the answer does not say why")
+			}
+			if node.statusReads != 0 {
+				t.Errorf("the status was read %d times after a refused order", node.statusReads)
+			}
+		})
+	}
+}
+
+// TestFollowThatFailsIsAnErrorThatSaysWhy : 500, and the message of the error.
+func TestFollowThatFailsIsAnErrorThatSaysWhy(t *testing.T) {
+	node := &fakeNode{current: replica, followErr: errors.New("log: segment 3 is corrupt")}
+	rec := callWith(Handler(token, node), http.MethodPost, "/follow", bearer(token), followBody(newPrimary))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status code = %d, want 500", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "segment 3 is corrupt") {
+		t.Errorf("the answer does not carry the error: %q", rec.Body)
+	}
+	if node.statusReads != 0 {
+		t.Errorf("the status was read %d times after a failed order", node.statusReads)
+	}
+}
+
+// TestFollowWithTheAddressRefusedByTheNodeIsABadRequest : the node is the last line
+// of defence on what an address is.
+func TestFollowWithTheAddressRefusedByTheNodeIsABadRequest(t *testing.T) {
+	node := &fakeNode{current: replica, followErr: server.ErrNoPrimaryAddress}
+	rec := callWith(Handler(token, node), http.MethodPost, "/follow", bearer(token), followBody(newPrimary))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status code = %d, want 400", rec.Code)
 	}
 }

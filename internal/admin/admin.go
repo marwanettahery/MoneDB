@@ -7,7 +7,7 @@
 //
 //	Authorization: Bearer <token>
 //
-// It answers GET /status and POST /promote.
+// It answers GET /status, POST /promote and POST /follow.
 package admin
 
 import (
@@ -27,6 +27,10 @@ type Node interface {
 	// Promote makes a primary of a replica, and returns server.ErrNotReplica for a
 	// node that is not one (see server.Server.Promote).
 	Promote() error
+	// Follow makes a replica follow the primary at addr, the replication address
+	// of a server (see server.Server.Follow). It returns server.ErrNotReplica for a
+	// node that is not a replica and server.ErrNoPrimaryAddress for an empty addr.
+	Follow(addr string) error
 }
 
 var _ Node = (*server.Server)(nil)
@@ -46,16 +50,17 @@ var _ Node = (*server.Server)(nil)
 //   - GET /status answers 200 with node.Status() as JSON (Content-Type
 //     application/json): {"role": ..., "flushedLSN": ..., "following": ...}. It is
 //     read at every request.
-//   - POST /promote is handled by handlePromote.
+//   - POST /promote is handled by handlePromote, and POST /follow by handleFollow.
 //   - Any other method on a path that exists answers 405 with the Allow header of
-//     that path ("GET" for /status, "POST" for /promote); any other path answers 404
-//     (once the token has been checked).
+//     that path ("GET" for /status, "POST" for /promote and /follow); any other
+//     path answers 404 (once the token has been checked).
 func Handler(token string, node Node) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		writeStatus(w, node)
 	})
 	mux.HandleFunc("POST /promote", handlePromote(node))
+	mux.HandleFunc("POST /follow", handleFollow(node))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expected := "Bearer " + token
 		provided := r.Header.Get("Authorization")
@@ -79,24 +84,85 @@ func Handler(token string, node Node) http.Handler {
 //   - When node.Promote returns nil: 200, with node.Status() as JSON (Content-Type
 //     application/json), read after the promotion so that it says "primary" and
 //     follows nobody.
-//   - When it returns server.ErrNotReplica (errors.Is: the node may wrap it): 409
-//     Conflict. The node is a primary already; the operator can tell that apart from
-//     a failure, and does not need to retry. The answer says why in its body.
-//   - When it returns any other error: 500, and the body carries the message of the
-//     error (the caller is authenticated, and needs the reason).
+//   - When it returns an error: the answer of writeOrderError (409 when the node is
+//     a primary already, 500 otherwise).
 //   - node.Status() is not read when the promotion failed.
 func handlePromote(node Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		if err := node.Promote(); err != nil {
-			code := http.StatusInternalServerError
-			if errors.Is(err, server.ErrNotReplica) {
-				code = http.StatusConflict
-			}
-			http.Error(w, err.Error(), code)
+			writeOrderError(w, err)
 			return
 		}
 		writeStatus(w, node)
 	}
+}
+
+// maxFollowBodySize is the most that handleFollow reads of a request: an address
+// is a few dozen bytes, and the API must not read what a caller decides to send.
+const maxFollowBodySize = 1 << 10
+
+// handleFollow returns the handler of POST /follow: it asks node to follow the
+// primary that the body names, once per request, and says how it went.
+//
+// The body is one JSON object, {"primary": "<host:port>"}, the replication address
+// of the primary to follow.
+//
+//   - A body that is not that answers 400, and node.Follow is not called: it is
+//     not valid JSON, it has a field that is not "primary" (a typo must not be
+//     ignored: "primry" would leave the replica where it is), "primary" is not a
+//     string, there is something after the object, it is longer than
+//     maxFollowBodySize, or "primary" is missing or empty. The answer says why.
+//   - Otherwise node.Follow is called with the address.
+//   - When it returns nil: 200, with node.Status() as JSON (Content-Type
+//     application/json), read after the order so that it says which primary the
+//     replica follows.
+//   - When it returns an error: the answer of writeOrderError.
+//   - node.Status() is not read when the order failed.
+func handleFollow(node Node) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var order struct {
+			Primary string `json:"primary"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxFollowBodySize))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&order); err != nil {
+			http.Error(w, "bad body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Decode stops after the first object: what follows it is not ours to ignore.
+		if decoder.More() {
+			http.Error(w, "bad body: something after the object", http.StatusBadRequest)
+			return
+		}
+		if order.Primary == "" {
+			http.Error(w, "bad body: primary is missing or empty", http.StatusBadRequest)
+			return
+		}
+		if err := node.Follow(order.Primary); err != nil {
+			writeOrderError(w, err)
+			return
+		}
+		writeStatus(w, node)
+	}
+}
+
+// writeOrderError answers an order that the node refused or could not do. The
+// caller is authenticated, so the answer says why in its body.
+//
+//   - server.ErrNotReplica (errors.Is: the node may wrap it): 409 Conflict. The
+//     node is not a replica; the operator can tell that apart from a failure, and
+//     does not need to retry.
+//   - server.ErrNoPrimaryAddress (errors.Is): 400 Bad Request.
+//   - Any other error: 500.
+func writeOrderError(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, server.ErrNotReplica):
+		code = http.StatusConflict
+	case errors.Is(err, server.ErrNoPrimaryAddress):
+		code = http.StatusBadRequest
+	}
+	http.Error(w, err.Error(), code)
 }
 
 // writeStatus answers with node.Status() as JSON.
